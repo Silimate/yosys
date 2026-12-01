@@ -1,0 +1,11 @@
+# verific -extnets: the input port added for a reference up to a parent's net drives the net that
+# reads it, so nothing is left undriven and the design matches one that passes the net down through
+# a port.
+
+verific -sv extnets_upward_ref.sv
+verific -import -extnets core gold
+select -assert-count 1 leaf/i:___extnets_*
+check -assert
+miter -equiv -flatten -make_assert gold core miter
+hierarchy -top miter
+sat -verify -prove-asserts -set-init-zero -tempinduct -seq 1 miter

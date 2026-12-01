@@ -3495,7 +3495,15 @@ struct VerificExtNets
 			string name = stringf("___extnets_%d", portname_cnt++);
 			Port *new_port = new Port(name.c_str(), drive_up ? DIR_OUT : DIR_IN);
 			nl->Add(new_port);
-			nl->Buf(net)->Connect(new_port);
+			if (drive_up)
+				nl->Buf(net)->Connect(new_port);
+			else {
+				// SILIMATE: an input port drives net through the buffer, not the other way round
+				Net *port_net = new Net(name.c_str());
+				nl->Add(port_net);
+				port_net->Connect(new_port);
+				nl->Buf(port_net, 0, net);
+			}
 
 			// create new Net in up Netlist
 			Net *new_net = final_net;
