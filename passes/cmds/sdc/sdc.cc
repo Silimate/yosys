@@ -121,7 +121,8 @@ struct SdcObjects {
 	// set_logic_zero/set_logic_one put on those ports (sdc -constants)
 	dict<size_t, std::vector<PortPattern>> port_nodes;
 	std::vector<std::tuple<Wire*, BitSelection, State>> logic_constants;
-	bool constants_mode = false;
+	// SILIMATE: the flag (-constants, -keep_hierarchy) under which only exact queries resolve
+	std::string exact_flag;
 
 	void sniff_module(std::list<std::string>& hierarchy, Module* mod) {
 		std::string prefix;
@@ -707,9 +708,13 @@ void merge_or_init(const T& key, dict<T, BitSelection>& dst, const BitSelection&
 	}
 }
 
+static bool skip_inexact_query(SdcObjects* objects, int objc, Tcl_Obj* const objv[]); // SILIMATE
+
 static int sdc_get_pins_cmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_Obj* const objv[])
 {
 	auto* objects = (SdcObjects*)data;
+	if (skip_inexact_query(objects, objc, objv)) // SILIMATE
+		return getter_graph_node(TclCall{interp, objc, objv});
 	GetterOpts opts("get_pins", {"hierarchical", "hier", "regexp", "nocase", "hsc", "of_objects"});
 	opts.parse(objc, objv);
 	if (objects->collect_mode == SdcObjects::CollectMode::SimpleGetter)
@@ -724,9 +729,9 @@ static int sdc_get_pins_cmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_O
 	return getter_graph_node(TclCall{interp, objc, objv});
 }
 
-// SILIMATE: whether every argument is a list of exact port names, each with at most one numeric
-// bit index: what get_ports resolves without flags, wildcards or ranges
-static bool exact_port_query(int objc, Tcl_Obj* const objv[]) {
+// SILIMATE: whether every argument is a list of exact names, each with at most one numeric
+// bit index: what a getter resolves without flags, wildcards or ranges
+static bool exact_query(int objc, Tcl_Obj* const objv[]) {
 	for (int i = 1; i < objc; i++) {
 		YS_Tcl_Size count;
 		Tcl_Obj** elems;
@@ -745,16 +750,22 @@ static bool exact_port_query(int objc, Tcl_Obj* const objv[]) {
 	return true;
 }
 
+// SILIMATE: under -constants and -keep_hierarchy, a query this can't resolve exactly matches
+// nothing, with a warning, instead of stopping the pass
+static bool skip_inexact_query(SdcObjects* objects, int objc, Tcl_Obj* const objv[]) {
+	if (objects->exact_flag.empty() || exact_query(objc, objv))
+		return false;
+	std::string query;
+	for (int i = 0; i < objc; i++)
+		query += (i ? " " : "") + std::string(Tcl_GetString(objv[i]));
+	log_warning("%s: sdc %s resolves only exact names and bits; it matches nothing.\n", query, objects->exact_flag);
+	return true;
+}
+
 static int sdc_get_ports_cmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_Obj* const objv[])
 {
 	auto* objects = (SdcObjects*)data;
-	// SILIMATE: under -constants, a query this can't resolve exactly matches nothing, with a warning,
-	// instead of stopping the pass
-	if (objects->constants_mode && !exact_port_query(objc, objv)) {
-		std::string query;
-		for (int i = 0; i < objc; i++)
-			query += (i ? " " : "") + std::string(Tcl_GetString(objv[i]));
-		log_warning("%s: sdc -constants resolves only exact port names and bits; it matches nothing.\n", query);
+	if (skip_inexact_query(objects, objc, objv)) { // SILIMATE
 		int ret = getter_graph_node(TclCall{interp, objc, objv});
 		if (ret == TCL_OK)
 			if (auto idx = magic_node_index(Tcl_GetStringResult(interp)))
@@ -831,6 +842,8 @@ static int sdc_set_logic_cmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_
 static int sdc_get_nets_cmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_Obj* const objv[])
 {
 	auto* objects = (SdcObjects*)data;
+	if (skip_inexact_query(objects, objc, objv)) // SILIMATE
+		return getter_graph_node(TclCall{interp, objc, objv});
 	GetterOpts opts("get_nets", {"hierarchical", "hier", "regexp", "nocase", "hsc", "of_objects"});
 	opts.parse(objc, objv);
 	if (objects->collect_mode == SdcObjects::CollectMode::SimpleGetter)
@@ -901,6 +914,10 @@ struct SdcPass : public Pass {
 		log("\n");
 		log("    -keep_hierarchy\n");
 		log("        Add keep_hierarchy attributes while retaining SDC validity.\n");
+		// SILIMATE
+		log("        Only exact names and numeric bits resolve: get_pins, get_nets and\n");
+		log("        get_ports queries with flags, wildcards or ranges match nothing, with a\n");
+		log("        warning, and other getters are skipped.\n");
 		log("\n");
 		// SILIMATE
 		log("    -constants\n");
@@ -964,10 +981,15 @@ struct SdcPass : public Pass {
 		// SILIMATE: -constants reads only get_ports results, so the stubs' unknown records every other
 		// getter (get_cells, get_pins, get_nets, ...) unparsed: their flags and patterns can't stop it
 		if (constants_mode) {
-			sdc.objects->constants_mode = true;
+			sdc.objects->exact_flag = "-constants";
 			Tcl_SetVar(interp, "sdc_any_getter", "1", TCL_GLOBAL_ONLY);
 			for (auto cmd : {"get_pins", "get_nets"})
 				Tcl_DeleteCommand(interp, cmd);
+		}
+		// SILIMATE: -keep_hierarchy needs only exact get_pins and get_nets, so it gets past the rest too
+		if (keep_hierarchy_mode) {
+			sdc.objects->exact_flag = "-keep_hierarchy";
+			Tcl_SetVar(interp, "sdc_any_getter", "1", TCL_GLOBAL_ONLY);
 		}
 		std::string stub_path = "+/sdc/graph-stubs.sdc";
 		rewrite_filename(stub_path);

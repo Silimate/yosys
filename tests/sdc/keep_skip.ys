@@ -1,0 +1,14 @@
+read_verilog alu_sub.v
+proc
+hierarchy -auto-top
+
+# Queries -keep_hierarchy can't resolve match nothing, and getters it doesn't know are skipped
+logger -expect warning "it matches nothing" 4
+sdc -keep_hierarchy keep_skip.sdc
+logger -check-expected
+
+# What it resolves still keeps its hierarchy
+flatten
+select -assert-mod-count 0 adder
+select -assert-mod-count 1 wrapper
+select -assert-mod-count 1 alu
