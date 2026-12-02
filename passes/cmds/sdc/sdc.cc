@@ -290,9 +290,9 @@ struct SdcObjects {
 			for (auto& [ref, _] : objects->constrained_pins) {
 				Cell* cell = ref.second.first;
 				tracked_modules.insert(cell->module);
-				// SILIMATE: and the cell itself, as flattening it removes the pin
+				// SILIMATE: and the cell itself, whitebox too (flatten -wb), as flattening it removes the pin
 				Module* type = design->module(cell->type);
-				if (type && !type->get_blackbox_attribute()) {
+				if (type && !type->get_blackbox_attribute(true)) {
 					cell->set_bool_attribute(ID::keep_hierarchy);
 					log("Keeping %s.%s: the SDC names its pin %s.\n", log_id(cell->module), log_id(cell), ref.first);
 				}
