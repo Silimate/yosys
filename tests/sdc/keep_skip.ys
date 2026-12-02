@@ -12,3 +12,22 @@ flatten
 select -assert-mod-count 0 adder
 select -assert-mod-count 1 wrapper
 select -assert-mod-count 1 alu
+
+# Only a name's last bracket is a bit index, so a generate block's name resolves
+design -reset
+read_verilog <<EOT
+module sub(input [1:0] a, output [1:0] y);
+	genvar i;
+	for (i = 0; i < 1; i = i + 1) begin : gen
+		wire [1:0] x = ~a;
+		assign y = x;
+	end
+endmodule
+module top(input [1:0] a, output [1:0] y);
+	sub u(.a(a), .y(y));
+endmodule
+EOT
+hierarchy -top top
+sdc -keep_hierarchy keep_gen.sdc
+flatten
+select -assert-mod-count 1 sub

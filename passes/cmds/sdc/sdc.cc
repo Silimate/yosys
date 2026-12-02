@@ -730,7 +730,8 @@ static int sdc_get_pins_cmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_O
 }
 
 // SILIMATE: whether every argument is a list of exact names, each with at most one numeric
-// bit index: what a getter resolves without flags, wildcards or ranges
+// bit index: what a getter resolves without flags, wildcards or ranges. As in matches(), only
+// the last bracket is a bit index, so a generate block's name (gen[0].x[0]) is exact.
 static bool exact_query(int objc, Tcl_Obj* const objv[]) {
 	for (int i = 1; i < objc; i++) {
 		YS_Tcl_Size count;
@@ -739,7 +740,7 @@ static bool exact_query(int objc, Tcl_Obj* const objv[]) {
 			return false;
 		for (YS_Tcl_Size j = 0; j < count; j++) {
 			std::string pat = Tcl_GetString(elems[j]);
-			size_t open = pat.find('[');
+			size_t open = pat.rfind('[');
 			std::string index = open == std::string::npos ? "0" : pat.substr(open + 1, pat.size() - open - 2);
 			if (pat.empty() || pat[0] == '-' || pat.find_first_of("*?") != std::string::npos ||
 					(open != std::string::npos && pat.back() != ']') || index.empty() ||
