@@ -1,0 +1,15 @@
+read_verilog keep_pins.v
+proc
+hierarchy -top top
+
+# A pin on an instance keeps that instance, not others of its module, and its parents, in each branch,
+# and a whitebox instance under flatten -wb
+sdc -keep_hierarchy keep_pins.sdc
+flatten -wb
+
+select -assert-count 1 t:mux2
+select -assert-count 1 t:inv
+select -assert-count 1 t:mid
+select -assert-count 1 t:side
+select -assert-count 0 t:buffer
+select -assert-count 1 t:wbuf

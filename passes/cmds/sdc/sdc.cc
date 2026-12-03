@@ -270,21 +270,15 @@ struct SdcObjects {
 	class KeepHierarchyWorker {
 		std::unordered_set<Module*> tracked_modules = {};
 		Design* design = nullptr;
+		// SILIMATE: visit every child, so each branch holding a named object is kept
 		bool mark(Module* mod) {
-			for (auto* cell : mod->cells()) {
+			bool keep = tracked_modules.count(mod);
+			for (auto* cell : mod->cells())
 				if (auto* submod = design->module(cell->type))
-					if (mark(submod)) {
-						mod->set_bool_attribute(ID::keep_hierarchy);
-						return true;
-					}
-			}
-
-			if (tracked_modules.count(mod)) {
+					keep |= mark(submod);
+			if (keep)
 				mod->set_bool_attribute(ID::keep_hierarchy);
-				return true;
-			}
-
-			return false;
+			return keep;
 		}
 	public:
 		KeepHierarchyWorker(SdcObjects* objects, Design* d) : design(d) {
@@ -295,7 +289,14 @@ struct SdcObjects {
 				tracked_modules.insert(cell->module);
 			}
 			for (auto& [ref, _] : objects->constrained_pins) {
-				tracked_modules.insert(ref.second.first->module);
+				Cell* cell = ref.second.first;
+				tracked_modules.insert(cell->module);
+				// SILIMATE: and the cell itself, whitebox too (flatten -wb), as flattening it removes the pin
+				Module* type = design->module(cell->type);
+				if (type && !type->get_blackbox_attribute(true)) {
+					cell->set_bool_attribute(ID::keep_hierarchy);
+					log("Keeping %s.%s: the SDC names its pin %s.\n", log_id(cell->module), log_id(cell), ref.first);
+				}
 			}
 			for (auto& [ref, _] : objects->constrained_nets) {
 				tracked_modules.insert(ref.second->module);
@@ -725,6 +726,10 @@ static int sdc_get_pins_cmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_O
 	std::vector<std::tuple<std::string, SdcObjects::CellPin, BitSelection>> resolved;
 	const auto& pins = objects->design_pins;
 	resolved = find_matching<SdcObjects::CellPin, decltype(pins)>(pins, config, opts.patterns, "pin");
+
+	// SILIMATE: record the pins, as get_nets records nets
+	if (objects->collect_mode != SdcObjects::CollectMode::FullConstraint)
+		objects->merge_as_constrained(std::move(resolved));
 
 	return getter_graph_node(TclCall{interp, objc, objv});
 }
