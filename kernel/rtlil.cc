@@ -297,7 +297,7 @@ void RTLIL::OwningIdString::collect_garbage()
 		global_id_index_.erase(std::string_view(storage.buf, storage.size));
 		free(storage.buf);
 		storage = {nullptr, 0};
-		global_free_idx_list_.push_back(i);
+		// SILIMATE: a freed index is not reused, so names made in the same order always sort the same way
 	}
 
 	std::unordered_set<int> live_autoidx_ids;
