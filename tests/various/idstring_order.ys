@@ -1,0 +1,26 @@
+# The same design maps in the same order whatever names were created and freed before it
+read_verilog <<EOT
+module top(input [3:0] a, b, output [3:0] x, y, z);
+	assign x = a & b;
+	assign y = a | b;
+	assign z = a ^ b;
+endmodule
+EOT
+techmap
+rename -enumerate
+write_verilog -noattr idstring_order_1.out
+
+# opt_clean frees the names of the first run before the design is read again
+design -reset
+opt_clean
+read_verilog <<EOT
+module top(input [3:0] a, b, output [3:0] x, y, z);
+	assign x = a & b;
+	assign y = a | b;
+	assign z = a ^ b;
+endmodule
+EOT
+techmap
+rename -enumerate
+write_verilog -noattr idstring_order_2.out
+!cmp -s idstring_order_1.out idstring_order_2.out

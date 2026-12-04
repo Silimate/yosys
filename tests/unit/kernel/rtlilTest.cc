@@ -437,6 +437,15 @@ namespace RTLIL {
 		EXPECT_EQ(own.str(), "\\figblortle");
 	}
 
+	TEST_F(KernelRtlilTest, GarbageCollectionKeepsCreationOrder) {
+		// nothing refers to these two names, so collecting frees their indexes
+		IdString("\\gc_dead_a");
+		IdString("\\gc_dead_b");
+		OwningIdString::collect_garbage();
+		IdString first("\\gc_first"), second("\\gc_second");
+		EXPECT_LT(first.index_, second.index_);
+	}
+
 	TEST_F(KernelRtlilTest, LookupAutoidxId) {
 		IdString id = NEW_ID;
 		IdString id2 = IdString(id.str());
