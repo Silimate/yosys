@@ -1,8 +1,11 @@
+# SILIMATE: set before the SDC runs, so one that calls no stubbed command reads as no calls
+set sdc_call_index 0
+set sdc_calls {}
 proc unknown {args} {
     # Check if it's a getter
     if {[llength $args] > 0} {
         set first_arg [lindex $args 0]
-        # SILIMATE: sdc -constants sets sdc_any_getter, as it reads only get_ports results
+        # SILIMATE: sdc -constants and -keep_hierarchy set sdc_any_getter, as they skip other getters
         if {[string match "get_*" $first_arg] && ![info exists ::sdc_any_getter]} {
             # It's a getter, has it been redirected from specialized C++ code?
             if {[llength $args] > 1} {

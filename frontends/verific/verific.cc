@@ -141,6 +141,7 @@ vector<string> verific_force_ram_signals;
 static pool<std::string> verific_compile_as_blackbox;
 static int verific_promote_params_min; // SILIMATE: see param_ports.cc
 int verific_promote_params(const Array *veri_modules, const Array *vhdl_units, const Map *parameters, int min_variants);
+int verific_resolve_class_type_params(); // SILIMATE: see class_type_params.cc
 
 static unsigned compile_as_blackbox_cb(const char *module_name)
 {
@@ -2127,6 +2128,11 @@ void VerificImporter::merge_past_ffs(pool<RTLIL::Cell*> &candidates)
 		merge_past_ffs_clock(it.second, it.first.first, it.first.second);
 }
 
+// SILIMATE: a module's name spells out its parameter values, a type parameter's whole type
+// included, so nested type parameters can make it megabytes long
+static const size_t max_module_name_size = 4096;
+static const size_t long_module_name_prefix = 256;
+
 static std::string sha1_if_contain_spaces(std::string str)
 {
 	if(str.find_first_of(' ') != std::string::npos) {
@@ -2139,6 +2145,9 @@ static std::string sha1_if_contain_spaces(std::string str)
 			return sha1(str);
 		}
 	}
+	// SILIMATE: keep the start of a very long name, then a hash of all of it
+	if (str.size() > max_module_name_size)
+		return str.substr(0, long_module_name_prefix) + "$" + sha1(str);
 	return str;
 }
 
@@ -2223,6 +2232,7 @@ void VerificImporter::import_netlist(RTLIL::Design *design, Netlist *nl, std::ma
 {
 	std::string netlist_name = nl->GetAtt(" \\top") || is_blackbox(nl) ? nl->CellBaseName() : nl->Owner()->Name();
 	std::string module_name = netlist_name;
+	std::string long_name; // SILIMATE: the whole name, when it is too long to keep
 
 	if (nl->IsOperator() || nl->IsPrimitive()) {
 		module_name = "$verific$" + module_name;
@@ -2232,6 +2242,8 @@ void VerificImporter::import_netlist(RTLIL::Design *design, Netlist *nl, std::ma
 			module_name += nl->Name();
 			module_name += ")";
 		}
+		if (module_name.size() > max_module_name_size)
+			long_name = module_name;
 		module_name = "\\" + sha1_if_contain_spaces(module_name);
 	}
 
@@ -2305,6 +2317,10 @@ void VerificImporter::import_netlist(RTLIL::Design *design, Netlist *nl, std::ma
 	if (module->name.isPublic())
 		module->set_string_attribute(ID::hdlname, nl->CellBaseName());
 	module->set_string_attribute(ID(library), nl->Owner()->Owner()->Name());
+	// SILIMATE: the whole name, kept once: an attribute would be copied with the module, and into
+	// each $scopeinfo cell flatten makes from it
+	if (!long_name.empty())
+		design->scratchpad_set_string("verific.long_name." + module->name.unescape(), long_name);
 #ifdef VERIFIC_VHDL_SUPPORT
 	if (nl->IsFromVhdl()) {
 		NameSpace name_space(0);
@@ -3479,7 +3495,15 @@ struct VerificExtNets
 			string name = stringf("___extnets_%d", portname_cnt++);
 			Port *new_port = new Port(name.c_str(), drive_up ? DIR_OUT : DIR_IN);
 			nl->Add(new_port);
-			nl->Buf(net)->Connect(new_port);
+			if (drive_up)
+				nl->Buf(net)->Connect(new_port);
+			else {
+				// SILIMATE: an input port drives net through the buffer, not the other way round
+				Net *port_net = new Net(name.c_str());
+				nl->Add(port_net);
+				port_net->Connect(new_port);
+				nl->Buf(port_net, 0, net);
+			}
 
 			// create new Net in up Netlist
 			Net *new_net = final_net;
@@ -3750,6 +3774,7 @@ void import_all(const char* work, std::map<std::string,Netlist*> *nl_todo, Map *
 {
 #ifdef VERIFIC_SYSTEMVERILOG_SUPPORT
 	apply_force_ram_signals(work); // SILIMATE
+	verific_resolve_class_type_params(); // SILIMATE: C#(A)::x reached through C's type parameter
 #endif
 #ifdef YOSYSHQ_VERIFIC_EXTENSIONS
 	save_blackbox_msg_state();
@@ -3822,6 +3847,7 @@ std::set<std::string> import_tops(const char* work, std::map<std::string,Netlist
 
 #ifdef VERIFIC_SYSTEMVERILOG_SUPPORT
 	apply_force_ram_signals(work); // SILIMATE
+	verific_resolve_class_type_params(); // SILIMATE: C#(A)::x reached through C's type parameter
 #endif
 
 #ifdef VERIFIC_VHDL_SUPPORT
@@ -4297,9 +4323,10 @@ static std::string elaborate_and_import(Design *design, const std::map<std::stri
 
 		// SILIMATE: use Verific optimizations
 		if (verific_opt) {
-			log("  Optimizing netlist for %s.\n", it->first.c_str());
+			std::string name = sha1_if_contain_spaces(it->first);
+			log("  Optimizing netlist for %s.\n", name.c_str());
 
-			log("    Running post-elaboration for %s.\n", it->first.c_str());
+			log("    Running post-elaboration for %s.\n", name.c_str());
 			nl->PostElaborationProcess();
 		}
 
@@ -4467,6 +4494,10 @@ struct VerificPass : public Pass {
 		log("        +systemverilogext+<filepath>\n");
 		log("        +verilog1995ext+<filepath>\n");
 		log("        +verilog2001ext+<filepath>\n");
+#ifdef VERIFIC_VHDL_SUPPORT
+		// SILIMATE: say which files are read as VHDL
+		log("    A file whose extension is .vhd, .vhdl or .vho, in any case, is read as VHDL.\n");
+#endif
 		log("\n");
 		log("    analysis mode:\n");
 		log("        -ams\n");
@@ -5235,8 +5266,13 @@ struct VerificPass : public Pass {
 			Array *file_names_sv = new Array(POINTER_HASH);
 			FOREACH_ARRAY_ITEM(file_names, i, filename) {
 				std::string filename_str = filename;
-				if ((filename_str.substr(filename_str.find_last_of(".") + 1) == "vhd") ||
-						(filename_str.substr(filename_str.find_last_of(".") + 1) == "vhdl")) {
+				// SILIMATE: match the extension in any case, read .vho (a VHDL netlist) as VHDL,
+				// and don't take a name without a dot as its own extension
+				size_t dot = filename_str.find_last_of('.');
+				std::string ext = dot == std::string::npos ? "" : filename_str.substr(dot + 1);
+				for (auto &c : ext)
+					c = tolower((unsigned char)c);
+				if (ext == "vhd" || ext == "vhdl" || ext == "vho") {
 					if (!vhdl_file::Analyze(filename, work.c_str(), vhdl_mode)) {
 						verific_error_msg.clear();
 						log_cmd_error("Reading VHDL sources failed.\n");
