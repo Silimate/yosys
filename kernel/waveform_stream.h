@@ -10,7 +10,7 @@ YOSYS_NAMESPACE_BEGIN
 
 // --header FILE emits JSON arrays ["time", exponent, first_tick_string, last_tick_string]
 // and ["var", id, scope, name, width, is_reg]. --changes FILE END reads decimal ids from
-// stdin and emits "tick id bits" lines in time order through END (inclusive).
+// stdin until it closes, then emits "tick id bits" lines in time order through END (inclusive).
 class WaveformStream {
 public:
 	using Command = std::vector<std::string>;

@@ -42,36 +42,41 @@ WaveformStream::WaveformStream(Command args, const std::vector<uint32_t> &handle
 	for (auto &word : command) argv.push_back(&word[0]);
 	argv.push_back(nullptr);
 
-	// Spooling only the selection avoids pipe deadlocks and the argv size limit.
-	std::unique_ptr<FILE, decltype(&fclose)> input(tmpfile(), fclose);
-	if (!input) throw std::runtime_error("Cannot open waveform handle list");
-	for (uint32_t id : handles)
-		if (fprintf(input.get(), "%u\n", id) < 0) throw std::runtime_error("Cannot write waveform handle list");
-	if (fseek(input.get(), 0, SEEK_SET)) throw std::runtime_error("Cannot rewind waveform handle list");
-
-	int fds[2];
+	int in[2] = {-1, -1}, fds[2] = {-1, -1};
 #ifdef __linux__
-	int pipe_error = pipe2(fds, O_CLOEXEC);
+	int err = pipe2(in, O_CLOEXEC) || pipe2(fds, O_CLOEXEC) ? errno : 0;
 #else
-	int pipe_error = pipe(fds);
+	int err = pipe(in) || pipe(fds) ? errno : 0;
 #endif
-	if (pipe_error < 0) throw std::runtime_error("Cannot open waveform reader pipe");
 	posix_spawn_file_actions_t actions;
-	int err = posix_spawn_file_actions_init(&actions);
-	if (!err) {
-		if (!(err = posix_spawn_file_actions_adddup2(&actions, fileno(input.get()), STDIN_FILENO)) &&
+	if (!err && !(err = posix_spawn_file_actions_init(&actions))) {
+		if (!(err = posix_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO)) &&
 		    !(err = posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO)) &&
 		    !(err = posix_spawn_file_actions_addclose(&actions, fds[0])) &&
 		    !(err = posix_spawn_file_actions_addclose(&actions, fds[1])) &&
-		    !(err = posix_spawn_file_actions_addclose(&actions, fileno(input.get()))))
+		    !(err = posix_spawn_file_actions_addclose(&actions, in[0])) &&
+		    !(err = posix_spawn_file_actions_addclose(&actions, in[1])))
 			err = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
 		posix_spawn_file_actions_destroy(&actions);
 	}
+	close(in[0]);
 	close(fds[1]);
 	if (err) {
+		close(in[1]);
 		close(fds[0]);
 		throw std::runtime_error("Cannot start FSDB reader " + command.front() + ": " + strerror(err));
 	}
+	// A reader takes the whole selection before it writes; if it exits first, line() reports its status.
+	std::string ids;
+	for (uint32_t id : handles) ids += std::to_string(id) + "\n";
+	auto sigpipe = signal(SIGPIPE, SIG_IGN);
+	for (size_t sent = 0; sent < ids.size();) {
+		ssize_t count = write(in[1], ids.data() + sent, ids.size() - sent);
+		if (count >= 0) sent += count;
+		else if (errno != EINTR) break;
+	}
+	signal(SIGPIPE, sigpipe);
+	close(in[1]);
 	out = fdopen(fds[0], "r");
 	if (!out) {
 		close(fds[0]);

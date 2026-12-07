@@ -54,6 +54,8 @@ else:
     assert (scale, start, end) == (-12, 0, 20)
     assert signals == [(1, "dut", "clk", 1), (2, "dut", "data[1:0]", 2)]
     assert list(ys.FsdbChanges(str(waveform), [2], 10)) == [(0, 2, "xz"), (10, 2, "10")]
+    # A selection larger than a pipe buffer still reaches the reader whole.
+    assert list(ys.FsdbChanges(str(waveform), [2] * 100000, 10)) == [(0, 2, "xz"), (10, 2, "10")]
     header[0][-1] = "100"
     waveform.write_text(json.dumps([header, events]))
     assert ys.waveform_info(str(waveform))[2] == 100
@@ -103,7 +105,7 @@ else:
     os.environ["YOSYS_FSDB_READER"] = str(reader)
     reader.write_text("#!/bin/sh\nexit 3\n")
     try:
-        list(ys.FsdbChanges(str(waveform), [1], 10))
+        list(ys.FsdbChanges(str(waveform), [1] * 100000, 10))
     except RuntimeError as error:
         assert "FSDB reader failed" in str(error)
     else:
