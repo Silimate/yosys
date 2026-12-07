@@ -45,7 +45,6 @@ struct FstVar
 // Immutable hierarchy index of one waveform file, shared (and not duplicated) by every reader of it.
 struct FstIndex
 {
-	std::string external_path;
 	std::filesystem::file_time_type mtime;
 	uintmax_t file_size = 0;
 	uint64_t start = 0, end = 0;
@@ -92,7 +91,6 @@ class FstData
 	std::string autoScope(Module *topmod);
 	private:
 	void readExternalHeader(FstIndex &idx);
-	void replayExternal(const std::vector<fstHandle> &handles, uint64_t end);
 	void extractVarNames(FstIndex &idx);
 	static void registerVar(FstIndex &idx, const FstVar &var);
 	void flushDirty();

@@ -19,8 +19,6 @@
 
 #include "kernel/fstdata.h"
 #include "libs/json11/json11.hpp"
-#include <charconv>
-#include <cmath>
 
 USING_YOSYS_NAMESPACE
 
@@ -47,18 +45,8 @@ FstIndex::~FstIndex()
 
 static const std::vector<std::string> wave_units = {"s", "ms", "us", "ns", "ps", "fs", "as", "zs"};
 
-static uint64_t time_tick(const std::string &s)
-{
-	uint64_t value;
-	auto parsed = std::from_chars(s.data(), s.data() + s.size(), value);
-	if (parsed.ec != std::errc() || parsed.ptr != s.data() + s.size())
-		throw std::runtime_error("Invalid waveform time bound");
-	return value;
-}
-
 FstData::FstData(std::string filename) : ctx(nullptr), max_handle(0)
 {
-	rewrite_filename(filename);
 	// Reuse an index built earlier in this process, or inherited from the parent by fork
 	auto ext = std::filesystem::path(filename).extension().string();
 	std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
@@ -86,7 +74,7 @@ FstData::FstData(std::string filename) : ctx(nullptr), max_handle(0)
 
 	auto idx = std::make_shared<FstIndex>();
 	if (external) {
-		idx->external_path = filename;
+		idx->fst_path = filename;
 		idx->mtime = std::filesystem::last_write_time(filename);
 		idx->file_size = std::filesystem::file_size(filename);
 		readExternalHeader(*idx);
@@ -181,36 +169,25 @@ static std::string remove_spaces(std::string str)
 
 void FstData::readExternalHeader(FstIndex &idx)
 {
-	WaveformStream stream({"--header", idx.external_path});
+	WaveformStream stream({"--header", idx.fst_path});
 	std::string line, error;
 	bool got_time = false;
 	while (stream.line(line)) {
-		auto record = json11::Json::parse(line, error);
-		const auto &row = record.array_items();
-		if (!error.empty() || row.empty()) throw std::runtime_error("Invalid waveform header record");
-		if (row.size() == 4 && row[0].string_value() == "time" && !got_time) {
-			double scale = row[1].number_value();
-			if (!row[1].is_number() || scale != std::floor(scale) || scale < -21 || scale > 2)
-				throw std::runtime_error("Unsupported waveform timescale exponent");
-			idx.scale = int(scale);
-			idx.start = time_tick(row[2].string_value());
-			idx.end = time_tick(row[3].string_value());
-			if (idx.start > idx.end) throw std::runtime_error("Reversed waveform time range");
+		auto row = json11::Json::parse(line, error).array_items();
+		if (row.size() == 4 && row[0] == "time") {
+			idx.scale = row[1].int_value();
+			idx.start = std::stoull(row[2].string_value());
+			idx.end = std::stoull(row[3].string_value());
 			got_time = true;
-		} else if (got_time && row.size() == 6 && row[0].string_value() == "var" &&
-		           row[2].is_string() && row[3].is_string() && row[5].is_bool()) {
-			double id = row[1].number_value(), width = row[4].number_value();
-			if (id < 1 || id >= UINT32_MAX || id != std::floor(id) ||
-			    width < 1 || width > INT_MAX || width != std::floor(width))
-				throw std::runtime_error("Invalid waveform signal id or width");
-			FstVar var{fstHandle(id), remove_spaces(row[3].string_value()), idx.handle_to_var.count(fstHandle(id)) != 0,
-			           row[5].bool_value(), row[2].string_value(), int(width)};
+		} else if (row.size() == 6 && row[0] == "var") {
+			fstHandle id = row[1].int_value();
+			FstVar var{id, remove_spaces(row[3].string_value()), idx.handle_to_var.count(id) != 0,
+			           row[5].bool_value(), row[2].string_value(), row[4].int_value()};
 			normalize_brackets(var.scope);
 			registerVar(idx, var);
 			idx.max_handle = std::max(idx.max_handle, var.id);
-		} else {
-			throw std::runtime_error("Unexpected waveform header record");
-		}
+		} else
+			throw std::runtime_error("Invalid waveform header record: " + line);
 	}
 	if (!got_time) throw std::runtime_error("Missing waveform time range");
 }
@@ -462,32 +439,20 @@ void FstData::reconstruct_callback_attimes(uint64_t pnt_time, fstHandle pnt_faci
 	last_data[pnt_facidx].assign((const char *)pnt_value); // reuses existing capacity
 }
 
-void FstData::replayExternal(const std::vector<fstHandle> &handles, uint64_t end)
-{
-	if (handles.empty()) return;
-	WaveformStream stream({"--changes", index->external_path, std::to_string(end)}, handles);
-	uint64_t time;
-	fstHandle id;
-	std::string value;
-	while (curr_cycle <= last_cycle && stream.change(time, id, value))
-		reconstruct_callback_attimes(time, id, reinterpret_cast<const unsigned char *>(value.c_str()), value.size());
-}
-
 void FstData::reconstructAllAtTimes(std::vector<fstHandle> &signal, uint64_t start, uint64_t end, unsigned int end_cycle, CallbackFunction cb)
 {
+	if (!ctx) {
+		std::vector<fstHandle> all;
+		for (const auto &entry : index->handle_to_var) all.push_back(entry.first);
+		return reconstructAllAtTimesFiltered(signal, all, start, end, end_cycle, cb);
+	}
 	clk_signals = signal;
 	callback = cb;
 	resetReplay(start, end, end_cycle);
 
-	if (!ctx) {
-		std::vector<fstHandle> handles;
-		for (const auto &entry : index->handle_to_var) handles.push_back(entry.first);
-		replayExternal(handles, end);
-	} else {
-		fstReaderSetUnlimitedTimeRange(ctx);
-		fstReaderSetFacProcessMaskAll(ctx);
-		fstReaderIterBlocks2(ctx, reconstruct_clb_attimes, reconstruct_clb_varlen_attimes, this, nullptr);
-	}
+	fstReaderSetUnlimitedTimeRange(ctx);
+	fstReaderSetFacProcessMaskAll(ctx);
+	fstReaderIterBlocks2(ctx, reconstruct_clb_attimes, reconstruct_clb_varlen_attimes, this, nullptr);
 	if (last_time!=end_time && curr_cycle <= last_cycle) {
 		flushDirty();
 		callback(last_time);
@@ -511,7 +476,12 @@ void FstData::reconstructAllAtTimesFiltered(std::vector<fstHandle> &clk_signal, 
 		std::vector<fstHandle> handles = fac_mask;
 		handles.insert(handles.end(), clk_signals.begin(), clk_signals.end());
 		handles.erase(std::remove(handles.begin(), handles.end(), 0), handles.end());
-		replayExternal(handles, end);
+		WaveformStream stream({"--changes", index->fst_path, std::to_string(end)}, handles);
+		uint64_t time;
+		fstHandle id;
+		std::string value;
+		while (curr_cycle <= last_cycle && stream.change(time, id, value))
+			reconstruct_callback_attimes(time, id, reinterpret_cast<const unsigned char *>(value.c_str()), value.size());
 	} else {
 		// Need pre-start VCs so stable signals are not x at -start.
 		fstReaderSetUnlimitedTimeRange(ctx);

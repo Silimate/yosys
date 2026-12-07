@@ -1,4 +1,5 @@
 #include "kernel/waveform_stream.h"
+#include "kernel/log.h"
 
 #include <charconv>
 #include <cerrno>
@@ -19,8 +20,7 @@ USING_YOSYS_NAMESPACE
 std::function<WaveformStream::Command()> WaveformStream::resolve_reader;
 
 #if defined(YOSYS_ENABLE_SPAWN) && !defined(_WIN32)
-namespace {
-int wait_reader(int pid)
+static int wait_reader(int pid)
 {
 	int status;
 	while (waitpid(pid, &status, 0) < 0) {
@@ -28,26 +28,19 @@ int wait_reader(int pid)
 	}
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
-}
-#endif
 
 WaveformStream::WaveformStream(Command args, const std::vector<uint32_t> &handles)
 {
-#if defined(YOSYS_ENABLE_SPAWN) && !defined(_WIN32)
 	const char *override = std::getenv("YOSYS_FSDB_READER");
-	auto command = override && *override ? Command{override} : resolve_reader ? resolve_reader() : Command{"fsdb-reader"};
-	if (command.empty()) throw std::runtime_error("Missing FSDB reader command");
+	auto command = override && *override ? Command{override} : resolve_reader ? resolve_reader() : Command{};
+	if (command.empty()) command = {"fsdb-reader"};
 	command.insert(command.end(), args.begin(), args.end());
 	std::vector<char *> argv;
 	for (auto &word : command) argv.push_back(&word[0]);
 	argv.push_back(nullptr);
 
 	int in[2] = {-1, -1}, fds[2] = {-1, -1};
-#ifdef __linux__
-	int err = pipe2(in, O_CLOEXEC) || pipe2(fds, O_CLOEXEC) ? errno : 0;
-#else
 	int err = pipe(in) || pipe(fds) ? errno : 0;
-#endif
 	posix_spawn_file_actions_t actions;
 	if (!err && !(err = posix_spawn_file_actions_init(&actions))) {
 		if (!(err = posix_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO)) &&
@@ -77,43 +70,25 @@ WaveformStream::WaveformStream(Command args, const std::vector<uint32_t> &handle
 	}
 	signal(SIGPIPE, sigpipe);
 	close(in[1]);
-	out = fdopen(fds[0], "r");
-	if (!out) {
-		close(fds[0]);
-		kill(pid, SIGTERM);
-		wait_reader(pid);
-		throw std::runtime_error("Cannot read FSDB reader output");
-	}
 	fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-#else
-	(void)args;
-	(void)handles;
-	throw std::runtime_error("An external waveform reader requires POSIX process support");
-#endif
+	out = fdopen(fds[0], "r");
+	log_assert(out);
 }
 
 WaveformStream::~WaveformStream()
 {
 	if (out) fclose(out);
 	free(buf);
-#if defined(YOSYS_ENABLE_SPAWN) && !defined(_WIN32)
 	if (pid > 0) {
 		kill(pid, SIGTERM);
 		wait_reader(pid);
 	}
-#endif
 }
 
 bool WaveformStream::line(std::string &value)
 {
-#if defined(YOSYS_ENABLE_SPAWN) && !defined(_WIN32)
 	if (pid < 0) return false;
-	ssize_t count;
-	do {
-		errno = 0;
-		count = getline(&buf, &size, out);
-		if (count < 0 && errno == EINTR) clearerr(out);
-	} while (count < 0 && errno == EINTR);
+	ssize_t count = getline(&buf, &size, out);
 	if (count >= 0) {
 		if (!count || buf[count-1] != '\n') throw std::runtime_error("Incomplete waveform reader record");
 		value.assign(buf, count - 1);
@@ -123,11 +98,18 @@ bool WaveformStream::line(std::string &value)
 	auto status = wait_reader(pid);
 	pid = -1;
 	if (status != 0) throw std::runtime_error("FSDB reader failed; see reader diagnostic above");
-#else
-	(void)value;
-#endif
 	return false;
 }
+#else
+WaveformStream::WaveformStream(Command, const std::vector<uint32_t> &)
+{
+	throw std::runtime_error("An external waveform reader requires POSIX process support");
+}
+
+WaveformStream::~WaveformStream() {}
+
+bool WaveformStream::line(std::string &) { return false; }
+#endif
 
 bool WaveformStream::change(uint64_t &time, uint32_t &handle, std::string &value)
 {

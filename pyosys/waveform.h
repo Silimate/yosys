@@ -16,7 +16,7 @@ inline void bind_waveform(pybind11::module_ &m)
 			for (auto item : command) argv.push_back(py::cast<std::string>(item));
 			return argv;
 		}
-		return WaveformStream::Command{"fsdb-reader"};
+		return WaveformStream::Command{};
 	};
 	m.def("waveform_info", [](const std::string &filename) {
 		FstData data(filename);
