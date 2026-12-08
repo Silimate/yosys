@@ -1,0 +1,8 @@
+read_verilog alu_sub.v
+proc
+hierarchy -auto-top
+
+# An SDC that calls no stubbed command
+sdc no_calls.sdc
+sdc -keep_hierarchy no_calls.sdc
+select -assert-mod-count 0 A:keep_hierarchy

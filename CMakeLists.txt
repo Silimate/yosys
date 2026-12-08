@@ -54,6 +54,8 @@ option(YOSYS_DISABLE_THREADS "Disable threading" OFF)
 set(YOSYS_ABC_EXECUTABLE "" CACHE FILEPATH
 	"Path to the ABC executable (empty for vendored, 'INTEGRATED-NOTFOUND' for in-process)")
 option(YOSYS_WITHOUT_ABC "Disable ABC support (not recommended)" OFF)
+# SILIMATE: the lec pass proves cut miters with Bitwuzla, which it looks for beside yosys-abc
+set(YOSYS_BITWUZLA_EXECUTABLE "" CACHE FILEPATH "Bitwuzla binary for pyosys to ship beside yosys-abc (empty for none)")
 option(YOSYS_WITHOUT_ZLIB "Disable zlib integration" OFF)
 option(YOSYS_WITHOUT_LIBFFI "Disable libffi integration" OFF)
 option(YOSYS_WITHOUT_READLINE "Disable readline integration" ON)
@@ -402,7 +404,6 @@ yosys_core(everything BOOTSTRAP)
 
 # All of the source code.
 add_subdirectory(libs)
-link_libraries(backward)
 add_subdirectory(kernel)
 add_subdirectory(passes)
 add_subdirectory(frontends)
@@ -528,11 +529,34 @@ if (YOSYS_ENABLE_PYTHON)
 			)
 		endif()
 		if (NOT MSVC AND NOT YOSYS_WITHOUT_SLANG)
-			install(TARGETS sn 
+			install(TARGETS sn
 				DESTINATION ${pyosys_install_dir}
 			)
 		endif()
+		# SILIMATE: see YOSYS_BITWUZLA_EXECUTABLE. Its licenses, and those of the libraries it links,
+		# sit in ../share/licenses/bitwuzla from the binary (build_bitwuzla.sh puts them there)
+		if (YOSYS_BITWUZLA_EXECUTABLE)
+			install(PROGRAMS ${YOSYS_BITWUZLA_EXECUTABLE}
+				DESTINATION ${pyosys_install_dir}
+				RENAME bitwuzla
+			)
+			cmake_path(GET YOSYS_BITWUZLA_EXECUTABLE PARENT_PATH bitwuzla_bindir)
+			install(DIRECTORY ${bitwuzla_bindir}/../share/licenses/bitwuzla
+				DESTINATION ${pyosys_install_dir}/share/licenses
+			)
+		endif()
 		yosys_install_component_data(${library_components} DESTINATION ${pyosys_install_dir}/share)
+		# SILIMATE: a wheel can run where Tcl is not installed, so it carries Tcl's script
+		# library (init.tcl and friends) as share/tcl, which yosys_tcl_set_library() finds
+		if (YOSYS_ENABLE_TCL)
+			string(REGEX MATCH "^[0-9]+\\.[0-9]+" tcl_version "${tcl_VERSION}")
+			set(tcl_script_dir "${tcl_LIBDIR}/tcl${tcl_version}")
+			if (EXISTS "${tcl_script_dir}/init.tcl")
+				install(DIRECTORY "${tcl_script_dir}/" DESTINATION ${pyosys_install_dir}/share/tcl)
+			else()
+				message(WARNING "No Tcl script library at ${tcl_script_dir}; pyosys will not carry one")
+			endif()
+		endif()
 	endif()
 endif()
 

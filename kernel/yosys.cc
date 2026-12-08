@@ -21,10 +21,6 @@
 #include "kernel/log.h"
 #include "kernel/newcelltypes.h"
 
-#ifndef YOSYS_WITHOUT_BACKWARD
-#  include "libs/backward-cpp/backward.hpp"
-#endif
-
 #ifdef YOSYS_ENABLE_READLINE
 #  include <readline/readline.h>
 #  include <readline/history.h>
@@ -260,9 +256,6 @@ void yosys_setup()
 		return;
 	already_setup = true;
 	already_shutdown = false;
-#ifndef YOSYS_WITHOUT_BACKWARD
-	new backward::SignalHandling;
-#endif
 
 	IdString::ensure_prepopulated();
 
@@ -377,10 +370,10 @@ RTLIL::Design *yosys_get_design()
 	return yosys_design;
 }
 
-const char *create_prompt(RTLIL::Design *design, int recursion_counter)
+const char *create_prompt(RTLIL::Design *design, int recursion_counter, bool newline)
 {
 	static char buffer[100];
-	std::string str = "\n";
+	std::string str = newline ? "\n" : "";
 	if (recursion_counter > 1)
 		str += stringf("(%d) ", recursion_counter);
 	str += "yosys";
@@ -436,6 +429,15 @@ void rewrite_filename(std::string &filename)
 
 // defined in tclapi.cc
 extern int yosys_tcl_interp_init(Tcl_Interp *interp);
+
+// SILIMATE: point a new interpreter at the Tcl script library a pyosys wheel carries as
+// share/tcl, so Tcl_Init works where Tcl itself is not installed. Call before Tcl_Init.
+void yosys_tcl_set_library(Tcl_Interp *interp)
+{
+	std::string dir = yosys_share_dirname + "tcl";
+	if (!yosys_share_dirname.empty() && check_file_exists(dir + "/init.tcl"))
+		Tcl_SetVar(interp, "tcl_library", dir.c_str(), TCL_GLOBAL_ONLY);
+}
 
 extern Tcl_Interp *yosys_get_tcl_interp()
 {
@@ -605,7 +607,7 @@ std::string proc_self_dirname(void)
 		}
 	}
 	free(path);
-	log_error("Can't determine yosys executable path\n.");
+	log_error("Can't determine yosys executable path.\n");
 	return NULL;
 }
 #else
@@ -803,7 +805,8 @@ bool run_frontend(std::string filename, std::string command, RTLIL::Design *desi
 			from_to_active = run_from.empty();
 		}
 
-		log_comment("\n-- Executing script file `%s' --\n", filename);
+		log("\n");
+		log_comment("-- Executing script file `%s' --\n", filename);
 
 		FILE *f = stdin;
 
@@ -864,10 +867,11 @@ bool run_frontend(std::string filename, std::string command, RTLIL::Design *desi
 		return true;
 	}
 
+	log("\n");
 	if (filename == "-") {
-		log_comment("\n-- Parsing stdin using frontend `%s' --\n", command);
+		log_comment("-- Parsing stdin using frontend `%s' --\n", command);
 	} else {
-		log_comment("\n-- Parsing `%s' using frontend `%s' --\n", filename, command);
+		log_comment("-- Parsing `%s' using frontend `%s' --\n", filename, command);
 	}
 
 	if (command[0] == ' ') {
@@ -886,7 +890,8 @@ void run_pass(std::string command, RTLIL::Design *design)
 	if (design == nullptr)
 		design = yosys_design;
 
-	log_comment("\n-- Running command `%s' --\n", command);
+	log("\n");
+	log_comment("-- Running command `%s' --\n", command);
 
 	Pass::call(design, command);
 	log_flush();
@@ -925,10 +930,11 @@ void run_backend(std::string filename, std::string command, RTLIL::Design *desig
 	if (filename.empty())
 		filename = "-";
 
+	log("\n");
 	if (filename == "-") {
-		log_comment("\n-- Writing to stdout using backend `%s' --\n", command);
+		log_comment("-- Writing to stdout using backend `%s' --\n", command);
 	} else {
-		log_comment("\n-- Writing to `%s' using backend `%s' --\n", filename, command);
+		log_comment("-- Writing to `%s' using backend `%s' --\n", filename, command);
 	}
 
 	Backend::backend_call(design, NULL, filename, command);

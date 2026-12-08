@@ -246,6 +246,8 @@ struct SimInstance
 	};
 
 	dict<Cell*, ff_state_t> ff_database;
+	// Enable latch of each $icg: EN | SE as of the last step its CLK was low
+	dict<Cell*, State> icg_database;
 	dict<IdString, mem_state_t> mem_database;
 	pool<Cell*> formal_database;
 	pool<Cell*> initstate_database;
@@ -449,6 +451,9 @@ struct SimInstance
 				}
 			}
 
+			if (cell->type == ID($icg))
+				icg_database[cell] = State::Sx;
+
 			if (cell->is_mem_cell())
 			{
 				std::string name = cell->parameters.at(ID::MEMID).decode_string();
@@ -497,6 +502,9 @@ struct SimInstance
 					zinit(val);
 				zinit(mem.data);
 			}
+
+			for (auto &it : icg_database)
+				it.second = State::S0;
 		}
 	}
 
@@ -707,12 +715,9 @@ struct SimInstance
 
 		if (cell->type == ID($icg))
 		{
-			// Integrated clock gate: GCLK = CLK & (EN | SE)
+			// Integrated clock gate: GCLK = CLK & latched (EN | SE), see update_ph3
 			Const clk = get_state(cell->getPort(ID::CLK));
-			Const en = get_state(cell->getPort(ID::EN));
-			Const se = cell->hasPort(ID::SE) ? get_state(cell->getPort(ID::SE)) : Const(State::S0);
-			Const en_or_se = const_or(en, se, false, false, 1);
-			Const gclk = const_and(clk, en_or_se, false, false, 1);
+			Const gclk = const_and(clk, Const(icg_database.at(cell)), false, false, 1);
 			set_state(cell->getPort(ID::GCLK), gclk);
 			return;
 		}
@@ -786,6 +791,11 @@ struct SimInstance
 				log_warning("Unsupported evaluable cell type: %s (%s.%s)\n", cell->type.unescape(), module, cell);
 			else
 				set_state(sig_y, eval_state);
+			return;
+		}
+
+		if (cell->type == ID($barrier)) {
+			set_state(cell->getPort(ID::Y), get_state(cell->getPort(ID::A)));
 			return;
 		}
 
@@ -1075,6 +1085,18 @@ struct SimInstance
 				mem.past_wr_addr[i] = get_state(port.addr);
 				mem.past_wr_data[i] = get_state(port.data);
 			}
+		}
+
+		// An $icg's enable latch is transparent while CLK is low, so an enable that changes
+		// on or after a rising edge only gates the next one
+		for (auto &it : icg_database)
+		{
+			Cell *cell = it.first;
+			if (get_state(cell->getPort(ID::CLK))[0] != State::S0)
+				continue;
+			Const en = get_state(cell->getPort(ID::EN));
+			Const se = cell->hasPort(ID::SE) ? get_state(cell->getPort(ID::SE)) : Const(State::S0);
+			it.second = const_or(en, se, false, false, 1)[0];
 		}
 
 		// Do prints *before* assertions
@@ -1422,6 +1444,15 @@ struct SimInstance
 			}
 		}
 
+		// An $icg that starts with CLK high is partway through the pulse its GCLK shows. Nothing has
+		// propagated yet, so this sees only a CLK and GCLK the trace has on the cell's own nets
+		for (auto &it : icg_database) {
+			State gclk = get_state(it.first->getPort(ID::GCLK))[0];
+			if ((gclk == State::S0 || gclk == State::S1) &&
+					get_state(it.first->getPort(ID::CLK))[0] == State::S1)
+				it.second = gclk;
+		}
+
 		// Mark children dirty when their state changes so parents re-propagate.
 		for (auto child : children)
 			if (child.second->setInitState()) {
@@ -1738,20 +1769,26 @@ struct SimWorker : SimShared
 		for (auto t : tops) {
 			while (1)
 			{
-				if (debug)
-					log("\n-- ph1 --\n");
+				if (debug) {
+					log("\n");
+					log("-- ph1 --\n");
+				}
 
 				t->update_ph1();
 
-				if (debug)
-					log("\n-- ph2 --\n");
+				if (debug) {
+					log("\n");
+					log("-- ph2 --\n");
+				}
 
 				if (!t->update_ph2(gclk))
 					break;
 			}
 
-			if (debug)
-				log("\n-- ph3 --\n");
+			if (debug) {
+				log("\n");
+				log("-- ph3 --\n");
+			}
 
 			t->update_ph3(gclk);
 		}
@@ -1763,20 +1800,26 @@ struct SimWorker : SimShared
 		for (auto t : tops) {
 			while (1)
 			{
-				if (debug)
-					log("\n-- ph1 (settle) --\n");
+				if (debug) {
+					log("\n");
+					log("-- ph1 (settle) --\n");
+				}
 
 				t->update_ph1();
 
-				if (debug)
-					log("\n-- ph2 (settle) --\n");
+				if (debug) {
+					log("\n");
+					log("-- ph2 (settle) --\n");
+				}
 
 				if (!t->update_ph2(false, true))
 					break;
 			}
 
-			if (debug)
-				log("\n-- ph3 (settle) --\n");
+			if (debug) {
+				log("\n");
+				log("-- ph3 (settle) --\n");
+			}
 			t->update_ph3(false);
 		}
 	}
@@ -1786,20 +1829,26 @@ struct SimWorker : SimShared
 		for (auto t : tops) {
 			while (1)
 			{
-				if (debug)
-					log("\n-- ph1 (initialize) --\n");
+				if (debug) {
+					log("\n");
+					log("-- ph1 (initialize) --\n");
+				}
 
 				t->update_ph1();
 
-				if (debug)
-					log("\n-- ph2 (initialize) --\n");
+				if (debug) {
+					log("\n");
+					log("-- ph2 (initialize) --\n");
+				}
 
 				if (!t->update_ph2(false, true))
 					break;
 			}
 
-			if (debug)
-				log("\n-- ph3 (initialize) --\n");
+			if (debug) {
+				log("\n");
+				log("-- ph3 (initialize) --\n");
+			}
 			t->update_ph3(true);
 		}
 	}
@@ -1824,8 +1873,10 @@ struct SimWorker : SimShared
 		top = tops.front();
 		register_signals();
 
-		if (debug)
-			log("\n===== 0 =====\n");
+		if (debug) {
+			log("\n");
+			log("===== 0 =====\n");
+		}
 		else if (verbose)
 			log("Simulating cycle 0.\n");
 
@@ -1843,8 +1894,10 @@ struct SimWorker : SimShared
 
 		for (int cycle = 0; cycle < numcycles; cycle++)
 		{
-			if (debug)
-				log("\n===== %d =====\n", int(cycle_width*cycle + cycle_width/2));
+			if (debug) {
+				log("\n");
+				log("===== %d =====\n", int(cycle_width*cycle + cycle_width/2));
+			}
 			else if (verbose)
 				log("Simulating cycle %d.\n", (cycle*2)+1);
 			set_inports(clock, State::S0);
@@ -1856,8 +1909,10 @@ struct SimWorker : SimShared
 			if (cycle == 0)
 				top->set_initstate_outputs(State::S0);
 
-			if (debug)
-				log("\n===== %d =====\n", int(cycle_width*cycle + cycle_width));
+			if (debug) {
+				log("\n");
+				log("===== %d =====\n", int(cycle_width*cycle + cycle_width));
+			}
 			else if (verbose)
 				log("Simulating cycle %d.\n", (cycle*2)+2);
 
@@ -2321,10 +2376,10 @@ struct SimWorker : SimShared
 		bool initial = true;
 		int cycle = 0;
 		uint64_t last_time = startCount;
-		log("Co-simulation from %lu%s to %lu%s", (unsigned long)startCount, fst->getTimescaleString(), (unsigned long)stopCount, fst->getTimescaleString());
+		std::string message = stringf("Co-simulation from %lu%s to %lu%s", (unsigned long)startCount, fst->getTimescaleString(), (unsigned long)stopCount, fst->getTimescaleString());
 		if (cycles_set)
-			log(" for %d clock cycle(s)",numcycles);
-		log("\n");
+			message += stringf(" for %d clock cycle(s)",numcycles);
+		log("%s\n", message);
 		bool all_samples = fst_clock.empty();
 		unsigned int end_cycle = cycles_set ? numcycles*2 : INT_MAX;
 
@@ -3035,10 +3090,10 @@ struct SimWorker : SimShared
 		}
 
 		int cycle = 0;
-		log("Generate testbench data from %lu%s to %lu%s", (unsigned long)startCount, fst->getTimescaleString(), (unsigned long)stopCount, fst->getTimescaleString());
+		std::string message = stringf("Generate testbench data from %lu%s to %lu%s", (unsigned long)startCount, fst->getTimescaleString(), (unsigned long)stopCount, fst->getTimescaleString());
 		if (cycles_set)
-			log(" for %d clock cycle(s)",numcycles);
-		log("\n");
+			message += stringf(" for %d clock cycle(s)",numcycles);
+		log("%s\n", message);
 
 		std::stringstream f;
 		f << stringf("`timescale 1%s/1%s\n", fst->getTimescaleString(),fst->getTimescaleString());
