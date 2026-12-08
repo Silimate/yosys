@@ -27,11 +27,6 @@
 USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
 
-static bool is_dw_module(Module *module)
-{
-	return RTLIL::unescape_id(module->name).compare(0, 2, "DW") == 0;
-}
-
 // Used to propagate information out of a module
 struct ModuleIndex {
 	Module *module;
@@ -106,6 +101,9 @@ struct ModuleIndex {
 
 		bool changed = false;
 		for (auto &[port_name, value] : instantiation->connections_) {
+			// `.port()` reads in as a zero-width connection: the same as leaving it out
+			if (value.empty())
+				continue;
 			Wire *port = module->wire(port_name);
 			if (!port || (!port->port_input && !port->port_output) || port->width != value.size()) {
 				log_error("Port %s connected on instance %s not found in module %s"
@@ -172,7 +170,8 @@ struct ModuleIndex {
 			SigSpec new_tie;
 
 			for (auto port_bit : class_) {
-				if (instantiation->connections_.count(port_bit.wire->name)) {
+				if (instantiation->connections_.count(port_bit.wire->name)
+						&& !instantiation->connections_.at(port_bit.wire->name).empty()) {
 					SigBit bit = instantiation->connections_.at(port_bit.wire->name)[port_bit.offset];
 					if (parent.used.check(bit)) {
 						if (!new_tie.empty()) {
@@ -295,6 +294,8 @@ struct UsageData {
 		dict<SigBit, SigBit> inputs;
 
 		for (auto &[port_name, value] : instance->connections_) {
+			if (value.empty())
+				continue;
 			Wire *port = module->wire(port_name);
 			if (!port || (!port->port_input && !port->port_output) || port->width != value.size()) {
 				log_error("Port %s connected on instance %s not found in module %s"
@@ -433,20 +434,62 @@ struct UsageData {
 	}
 };
 
+// What one round leaves the next: each module's index and its instances of other modules.
+struct RoundState {
+	dict<IdString, ModuleIndex> indices;
+	dict<Module *, std::vector<Cell *>> instances;
+	// The types of those instances, kept apart because opt_clean may since have removed one
+	dict<Module *, pool<IdString>> instance_types;
+
+	void index(RTLIL::Design *d, Module *module)
+	{
+		log_debug("Building index for %s\n", module);
+		indices.erase(module->name);
+		indices.emplace(module->name, ModuleIndex(module));
+		auto &cells = instances[module];
+		auto &types = instance_types[module];
+		cells.clear();
+		types.clear();
+		for (auto cell : module->cells())
+			if (d->module(cell->type) != nullptr) {
+				cells.push_back(cell);
+				types.insert(cell->type);
+			}
+	}
+};
+
 // Carry unused signals, constants and tie-togethers across one module boundary, and
 // return the modules that were rewritten. Every module is indexed as it stands when
 // the round starts, so a fact pushed into a module only moves on in the next round.
-static pool<Module *> run_round(RTLIL::Design *d)
+//
+// *dirty* holds the modules that changed since the last round, or is null on the first.
+// Every other module is as the last round left it, having found nothing to do there, so
+// it keeps its index, and it finds nothing again unless a parent of it changed (new usage
+// data) or a child did (a new index to apply). Skipping those takes no new names, so the
+// result is the same as indexing and visiting every module in every round.
+static pool<Module *> run_round(RTLIL::Design *d, RoundState &st, const pool<Module *> *dirty)
 {
-	dict<IdString, ModuleIndex> indices;
-	for (auto module : d->modules()) {
-		log_debug("Building index for %s\n", module);
-		indices.emplace(module->name, ModuleIndex(module));
+	// The children of a changed module, as it instantiated them before and after the change
+	pool<IdString> new_usage;
+	for (auto module : dirty ? std::vector<Module *>(dirty->begin(), dirty->end()) : d->modules()) {
+		if (dirty)
+			for (auto type : st.instance_types.at(module))
+				new_usage.insert(type);
+		st.index(d, module);
+		for (auto type : st.instance_types.at(module))
+			new_usage.insert(type);
 	}
+	auto changed_since = [&](IdString name) {
+		Module *module = d->module(name);
+		return !dirty || (module != nullptr && dirty->count(module));
+	};
 
+	auto selected = d->selected_modules(RTLIL::SELECT_WHOLE_ONLY, RTLIL::SB_UNBOXED_CMDERR);
 	dict<IdString, UsageData> usage_datas;
-	for (auto module : d->selected_modules(RTLIL::SELECT_WHOLE_ONLY, RTLIL::SB_UNBOXED_CMDERR)) {
-		if (module->get_bool_attribute(ID::top) || is_dw_module(module))
+	for (auto module : selected) {
+		if (module->get_bool_attribute(ID::top) || module->get_bool_attribute(ID(keep_boundary)))
+			continue;
+		if (!changed_since(module->name) && !new_usage.count(module->name))
 			continue;
 
 		log_debug("Starting usage data for %s\n", module);
@@ -454,43 +497,77 @@ static pool<Module *> run_round(RTLIL::Design *d)
 	}
 
 	for (auto module : d->modules()) {
-		for (auto cell : module->cells()) {
+		for (auto cell : st.instances.at(module)) {
 			if (usage_datas.count(cell->type)) {
 				log_debug("Account for instance %s of %s in %s\n", cell, cell->type.unescape(), module);
-				usage_datas.at(cell->type).refine(cell, indices.at(module->name));
+				usage_datas.at(cell->type).refine(cell, st.indices.at(module->name));
 			}
 		}
 	}
 
 	pool<Module *> changed;
-	for (auto module : d->selected_modules(RTLIL::SELECT_WHOLE_ONLY, RTLIL::SB_UNBOXED_CMDERR)) {
-		if (is_dw_module(module)) {
-			log_debug("Skipping DW module %s\n", log_id(module));
-			continue;
-		}
-
-		ModuleIndex &parent_index = indices.at(module->name);
+	for (auto module : selected) {
+		ModuleIndex &parent_index = st.indices.at(module->name);
 
 		// Rewrites the module's own body: constants and ties substituted for its
 		// inputs, unused outputs disconnected.
+		bool rewritten = false;
 		if (usage_datas.count(module->name)) {
 			log_debug("Applying usage data changes to %s\n", module);
-			if (usage_datas.at(module->name).apply_changes(parent_index))
+			if (usage_datas.at(module->name).apply_changes(parent_index)) {
 				changed.insert(module);
+				rewritten = true;
+			}
 		}
 
 		// Rewrites this module around each instance: a child's constant outputs
 		// connected in, unused child inputs disconnected.
-		for (auto cell : module->cells()) {
+		auto &cells = st.instances.at(module);
+		bool fresh = rewritten || changed_since(module->name);
+		for (auto cell : cells)
+			fresh = fresh || changed_since(cell->type);
+		if (!fresh)
+			continue;
+		for (auto cell : cells) {
 			Module *child = d->module(cell->type);
-			if (child != nullptr && !is_dw_module(child) && indices.count(cell->type)) {
+			if (child != nullptr && !child->get_bool_attribute(ID(keep_boundary)) && st.indices.count(cell->type)) {
 				log_debug("Applying changes to instance %s of %s in %s\n", cell, cell->type.unescape(), module);
-				if (indices.at(cell->type).apply_changes(parent_index, cell))
+				if (st.indices.at(cell->type).apply_changes(parent_index, cell))
 					changed.insert(module);
 			}
 		}
 	}
 	return changed;
+}
+
+static RTLIL::Selection select_modules(RTLIL::Design *d, const pool<Module *> &modules)
+{
+	RTLIL::Selection sel = RTLIL::Selection::EmptySelection(d);
+	for (auto module : modules)
+		sel.select(module);
+	return sel;
+}
+
+// Run opt_dff -sat on the modules and return the ones it changed, read back from its
+// opt_dff.changed record. A record the caller already keeps gets these names too;
+// otherwise the key is left unset again.
+static pool<Module *> fold_registers(RTLIL::Design *d, const pool<Module *> &modules)
+{
+	const std::string key = "opt_dff.changed";
+	bool kept = d->scratchpad.count(key);
+	size_t mark = kept ? d->scratchpad.at(key).size() : 0;
+	if (!kept)
+		d->scratchpad_set_string(key, "");
+	Pass::call_on_selection(d, select_modules(d, modules), "opt_dff -sat");
+	std::string names = d->scratchpad_get_string(key).substr(mark);
+	if (!kept)
+		d->scratchpad_unset(key);
+
+	pool<Module *> folded;
+	for (auto &name : split_tokens(names, "\n"))
+		if (Module *module = d->module(name))
+			folded.insert(module);
+	return folded;
 }
 
 struct OptHierPass : Pass {
@@ -504,6 +581,10 @@ struct OptHierPass : Pass {
 		log("This pass considers the design hierarchy and propagates unused signals, constant\n");
 		log("signals, and tied-together signals across module boundaries to facilitate\n");
 		log("optimization. Only the selected modules are affected.\n");
+		log("\n");
+		log("A module with the keep_boundary attribute keeps its ports as they are: nothing\n");
+		log("is pushed into it from its instances, and nothing comes out of it into its\n");
+		log("parents.\n");
 		log("\n");
 		log("A round carries each of these across one module boundary, so a constant tied\n");
 		log("off N levels above the logic that reads it takes N rounds to arrive. Getting\n");
@@ -528,11 +609,14 @@ struct OptHierPass : Pass {
 		log("        which just became constant, but also feeds its own D (a hold mux shared\n");
 		log("        with other logic, or an enable folded into the D cone), is only stuck\n");
 		log("        at that constant by induction, which plain opt_dff cannot prove.\n");
-		log("        opt_dff -sat and opt_expr repeat until opt_dff changes nothing, so the\n");
-		log("        logic and registers a folded register feeds fold before the next round\n");
-		log("        looks for constant outputs. A round stops after 16 repeats and leaves\n");
-		log("        the rest to the next, so -max_iter bounds the total. Solver effort is\n");
-		log("        capped by opt_dff's scratchpad options (see 'help opt_dff').\n");
+		log("        opt_dff -sat, opt_expr and opt_clean repeat until opt_dff changes\n");
+		log("        nothing, so the logic and registers a folded register feeds fold\n");
+		log("        before the next round looks for constant outputs. Each repeat revisits\n");
+		log("        only the modules the one before changed. A round stops after 16\n");
+		log("        repeats and leaves the modules still changing to the next, so\n");
+		log("        -max_iter bounds the total.\n");
+		log("        Solver effort is capped by opt_dff's scratchpad options (see\n");
+		log("        'help opt_dff').\n");
 		log("\n");
 		log("The number of rounds that changed something is left in the scratchpad as\n");
 		log("opt_hier.rounds, and opt_hier.saturated is set when the last round found\n");
@@ -593,8 +677,13 @@ struct OptHierPass : Pass {
 		bool saturated = false;
 		// modules whose fold loop hit its cap with work left, owed another round's cleanup
 		pool<Module *> unfinished;
+		RoundState state;
+		// what the last round and the optimization after it touched
+		pool<Module *> dirty;
+		bool first = true;
 		while (true) {
-			pool<Module *> changed = run_round(d);
+			pool<Module *> changed = run_round(d, state, first ? nullptr : &dirty);
+			first = false;
 			changed.insert(unfinished.begin(), unfinished.end());
 			unfinished.clear();
 			if (changed.empty()) {
@@ -610,30 +699,38 @@ struct OptHierPass : Pass {
 			// act on nothing this pass put there.
 			log("Round %d rewrote %d module(s); optimizing them before the next round.\n",
 					rounds, GetSize(changed));
-			RTLIL::Selection sel = RTLIL::Selection::EmptySelection(d);
-			for (auto module : changed)
-				sel.select(module);
+			RTLIL::Selection sel = select_modules(d, changed);
 			std::string opt_expr_cmd = full ? "opt_expr -full" : "opt_expr";
+			std::string opt_clean_cmd = purge ? "opt_clean -purge" : "opt_clean";
 			Pass::call_on_selection(d, sel, opt_expr_cmd);
-			if (!sat)
+			// opt_dff merges a reset or enable mux into a register only if nothing else
+			// reads it, so first drop logic left reading it for an output the round cut
+			Pass::call_on_selection(d, sel, opt_clean_cmd);
+			if (!sat) {
 				Pass::call_on_selection(d, sel, "opt_dff");
+				Pass::call_on_selection(d, sel, opt_clean_cmd);
+			}
 			// A register opt_dff just folded feeds logic the opt_expr above already passed
 			// over, and that logic can hold another register's D. Both must fold before the
-			// next round, or it sees no constant output and stops. Unsetting the flag here is
-			// safe: rounds > 0, so it is set again once the rounds finish. The cap bounds a
-			// round's cost; a longer chain carries on in the next round, so -max_iter bounds it.
+			// next round, or it sees no constant output and stops. Modules don't affect each
+			// other until the next round, so a module opt_dff left alone has nothing new for
+			// opt_expr or the next opt_dff, and each repeat revisits only the modules the one
+			// before changed. The cap bounds a round's cost; the modules still changing at it
+			// carry on in the next round, so -max_iter bounds it. Each module is cleaned
+			// right after the last pass that changed it, so the round needs no final clean.
+			pool<Module *> folding = changed;
 			for (int fold = 0; sat; fold++) {
 				if (fold == max_sat_folds) {
-					unfinished = changed;
+					unfinished = folding;
 					break;
 				}
-				d->scratchpad_unset("opt.did_something");
-				Pass::call_on_selection(d, sel, "opt_dff -sat");
-				if (!d->scratchpad_get_bool("opt.did_something"))
+				folding = fold_registers(d, folding);
+				if (folding.empty())
 					break;
-				Pass::call_on_selection(d, sel, opt_expr_cmd);
+				Pass::call_on_selection(d, select_modules(d, folding), opt_expr_cmd);
+				Pass::call_on_selection(d, select_modules(d, folding), opt_clean_cmd);
 			}
-			Pass::call_on_selection(d, sel, purge ? "opt_clean -purge" : "opt_clean");
+			dirty = std::move(changed);
 		}
 
 		if (max_iter != 1) {

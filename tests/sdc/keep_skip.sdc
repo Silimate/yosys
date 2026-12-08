@@ -1,0 +1,7 @@
+create_clock -name clk -period 1 [get_ports {A[*]}]
+set_input_delay 1 -clock clk [get_ports -regexp {B.*}]
+set_false_path -through [get_pins -hierarchical {*/y}]
+set_false_path -to [get_nets -hierarchical {alu/*}]
+set_disable_timing [get_cells alu/adder]
+set clk_name [get_object_name [get_clocks clk]]
+group_path -name ops -through [get_nets {alu/operation[0]}]

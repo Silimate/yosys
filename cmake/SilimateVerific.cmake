@@ -1,7 +1,7 @@
 if (YOSYS_ENABLE_VERIFIC)
 	# user-facing options
 	option(WITH_VERIFIC_SYSTEMVERILOG "Enable Verific SystemVerilog support" ON)
-	option(WITH_VERIFIC_VHDL "Enable Verific VHDL support" OFF)
+	option(WITH_VERIFIC_VHDL "Enable Verific VHDL support" ON)
 	option(WITH_VERIFIC_HIER_TREE "Enable Verific hier_tree component" ON)
 	option(WITH_VERIFIC_SILIMATE_EXTENSIONS "Enable Silimate-specific Verific modifications" ON)
 	option(WITH_VERIFIC_YOSYSHQ_EXTENSIONS "Enable YosysHQ-specific Verific modifications" OFF)
@@ -20,7 +20,6 @@ if (YOSYS_ENABLE_VERIFIC)
 	condition(ENABLE_VERIFIC_UPF WITH_VERIFIC_UPF AND YOSYS_ENABLE_TCL)
 
 	# construct component list
-	## VERILOG MUST BE FIRST OR THE LINUX LINK FAILS!
 	if (ENABLE_VERIFIC_SYSTEMVERILOG)
 		list(APPEND YOSYS_VERIFIC_COMPONENTS verilog)
 	endif()
@@ -44,8 +43,16 @@ if (YOSYS_ENABLE_VERIFIC)
 		list(APPEND YOSYS_VERIFIC_COMPONENTS extensions)
 	endif()
 
+	# This drop's Verilog parser includes and calls its VHDL one, so vhdl is compiled whenever verilog
+	# is; WITH_VERIFIC_VHDL only turns on the frontend's VHDL support
+	set(verific_source_components ${YOSYS_VERIFIC_COMPONENTS})
+	if ("verilog" IN_LIST verific_source_components AND NOT "vhdl" IN_LIST verific_source_components)
+		list(APPEND verific_source_components vhdl)
+	endif()
+
 	# Prepare verific interface library as in YosysVerific.cmake
-	get_verific_options(verific_include_dirs verific_libraries ${YOSYS_VERIFIC_COMPONENTS})
+	add_library(verific INTERFACE)
+	get_verific_options(verific_include_dirs verific_libraries ${verific_source_components})
 	target_include_directories(verific INTERFACE
 		${verific_include_dirs}
 	)
@@ -67,7 +74,8 @@ if (YOSYS_ENABLE_VERIFIC)
 
 	set(verific_data_files)
 	if ("vhdl" IN_LIST YOSYS_VERIFIC_FEATURES)
-		foreach (vdb_std 1987 1993 2008 2019)
+		# 1987 and 1993 aren't shipped: verific.cc reads those dialects against the 2008 packages
+		foreach (vdb_std 2008 2019)
 			set(vdb_std_root ${YOSYS_VERIFIC_DIR}/vhdl_packages/vdbs_${vdb_std})
 			file(GLOB_RECURSE vdb_files RELATIVE ${vdb_std_root} ${vdb_std_root}/*)
 			foreach (vdb_file ${vdb_files})
@@ -79,123 +87,26 @@ if (YOSYS_ENABLE_VERIFIC)
 		endforeach()
 	endif()
 
-	# A source release is compiled here; the Silimate-specific objects below are for binary drops
-	if (EXISTS ${YOSYS_VERIFIC_DIR}/util/Strings.cpp)
-		# Installed for code that calls Verific's API: each compiled package's headers and, with
-		# SystemVerilog, the std package's source
-		foreach (component ${YOSYS_VERIFIC_COMPONENTS})
-			file(GLOB component_sources ${YOSYS_VERIFIC_DIR}/${component}/*.cpp)
-			list(APPEND verific_sources ${component_sources})
-			file(GLOB component_headers RELATIVE ${YOSYS_VERIFIC_DIR} ${YOSYS_VERIFIC_DIR}/${component}/*.h)
-			foreach (header ${component_headers})
-				list(APPEND verific_data_files include/verific/${header} ${YOSYS_VERIFIC_DIR}/${header})
-			endforeach()
+	# Compiled from Verific's source; its flex and bison outputs are checked in. Headers are installed
+	# for code that calls Verific's API: each compiled package's and, with SystemVerilog, the std
+	# package's source
+	foreach (component ${verific_source_components})
+		file(GLOB component_sources ${YOSYS_VERIFIC_DIR}/${component}/*.cpp)
+		list(APPEND verific_sources ${component_sources})
+		file(GLOB component_headers RELATIVE ${YOSYS_VERIFIC_DIR} ${YOSYS_VERIFIC_DIR}/${component}/*.h)
+		foreach (header ${component_headers})
+			list(APPEND verific_data_files include/verific/${header} ${YOSYS_VERIFIC_DIR}/${header})
 		endforeach()
-		if ("verilog" IN_LIST YOSYS_VERIFIC_COMPONENTS)
-			list(APPEND verific_data_files
-				include/verific/verilog_packages/std.sv ${YOSYS_VERIFIC_DIR}/verilog_packages/std.sv
-			)
-		endif()
-		add_library(verific_source STATIC ${verific_sources})
-		target_include_directories(verific_source PRIVATE ${verific_include_dirs})
-		target_link_libraries(verific_source PUBLIC PkgConfig::zlib)
-		target_link_libraries(verific INTERFACE verific_source)
-		return()
-	endif()
-
-	# Prepare Silimate-specific objects overriding existing Verific symbols
-	flex_target(veri_flex
-		${YOSYS_VERIFIC_DIR}/verilog/verilog.l
-		veri_lex.cpp
-		COMPILE_FLAGS "--prefix=veri --noline"
-	)
-	bison_target(veri_yacc
-		${YOSYS_VERIFIC_DIR}/verilog/verilog.y
-		veri_yacc.cpp
-		DEFINES_FILE veri_yacc.h
-		COMPILE_FLAGS "--name-prefix=veri --no-lines"
-	)
-
-	string(REPLACE ".a" ".raw.a" VERIFIC_RAW_LIB_SUFFIX "${VERIFIC_LIB_SUFFIX}")
-
-	# prepare archive list
-	foreach(component ${YOSYS_VERIFIC_COMPONENTS})
-		if (component STREQUAL "util")
-			list(APPEND VERIFIC_OBJECTS ${YOSYS_VERIFIC_DIR}/${component}/util${VERIFIC_RAW_LIB_SUFFIX})
-		elseif (component STREQUAL "database")
-			list(APPEND VERIFIC_OBJECTS ${YOSYS_VERIFIC_DIR}/${component}/database${VERIFIC_RAW_LIB_SUFFIX})
-		elseif (component STREQUAL "verilog")
-			list(APPEND VERIFIC_OBJECTS ${YOSYS_VERIFIC_DIR}/${component}/verilog${VERIFIC_RAW_LIB_SUFFIX})
-		else()
-			list(APPEND VERIFIC_OBJECTS ${YOSYS_VERIFIC_DIR}/${component}/${component}${VERIFIC_LIB_SUFFIX})
-		endif()
 	endforeach()
-
-	add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/empty.cpp
-		COMMAND touch ${CMAKE_CURRENT_BINARY_DIR}/empty.cpp
-	)
-	if (APPLE)
-		# The macOS/Darwin route:
-		#
-		# Compile one large libverific_merged.a that emplaces the Silimate objects,
-		# and then as a post-build step, add the Verific objects with localized
-		# symbols (i.e. deprioritized one-by-one.)
-		#
-		# Removing symbols does not work and weakning them does not work. Both
-		# result in linker errors.
-		add_library(verific_merged STATIC
-			${CMAKE_CURRENT_BINARY_DIR}/empty.cpp # empty file so the source list isn't empty if silimate extensions are off
-			$<${ENABLE_VERIFIC_SILIMATE_EXTENSIONS}:veri_yacc.cpp>
-			$<${ENABLE_VERIFIC_SILIMATE_EXTENSIONS}:veri_lex.cpp>
-			$<${ENABLE_VERIFIC_SILIMATE_EXTENSIONS}:${YOSYS_VERIFIC_DIR}/util/UtilSilimate.cpp>
-			$<${ENABLE_VERIFIC_SILIMATE_EXTENSIONS}:${YOSYS_VERIFIC_DIR}/database/DBSilimate.cpp>
-			$<${ENABLE_VERIFIC_SILIMATE_EXTENSIONS}:${YOSYS_VERIFIC_DIR}/verilog/VeriSilimate.cpp>
-		)
-		add_custom_command(TARGET verific_merged POST_BUILD
-			DEPENDS
-				${VERIFIC_OBJECTS}
-			COMMAND
-				env CMAKE_OBJCOPY=${CMAKE_OBJCOPY} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/SilimateVerific-merge-archive.py $<TARGET_FILE:verific_merged> ${VERIFIC_OBJECTS}
-		)
-		target_link_libraries(verific INTERFACE
-			PkgConfig::zlib
-			verific_merged
-		)
-	else()
-		# The Linux route:
-		#
-		# Compile libverific_merged as a set of objects, which are linked first
-		# followed by each .a file discretely.
-		#
-		# The linker is configured to allow multiple definitions, in which symbols
-		# encountered first are the one linked.
-		#
-		# A merged static archive as done to attempt to keep Linux consistent with
-		# Darwin but it results in either an invalid combination of objects (causing
-		# inconsistencies and memory issues) or straight up linker errors.
-		add_library(verific_merged OBJECT
-			${CMAKE_CURRENT_BINARY_DIR}/empty.cpp # empty file so the source list isn't empty if silimate extensions are off
-			$<${ENABLE_VERIFIC_SILIMATE_EXTENSIONS}:veri_yacc.cpp>
-			$<${ENABLE_VERIFIC_SILIMATE_EXTENSIONS}:veri_lex.cpp>
-			$<${ENABLE_VERIFIC_SILIMATE_EXTENSIONS}:${YOSYS_VERIFIC_DIR}/util/UtilSilimate.cpp>
-			$<${ENABLE_VERIFIC_SILIMATE_EXTENSIONS}:${YOSYS_VERIFIC_DIR}/database/DBSilimate.cpp>
-			$<${ENABLE_VERIFIC_SILIMATE_EXTENSIONS}:${YOSYS_VERIFIC_DIR}/verilog/VeriSilimate.cpp>
-		)
-		add_link_options("-Wl,--allow-multiple-definition")
-		target_link_libraries(verific INTERFACE
-			PkgConfig::zlib
-			$<TARGET_OBJECTS:verific_merged>
-			${VERIFIC_OBJECTS}
+	if ("verilog" IN_LIST YOSYS_VERIFIC_COMPONENTS)
+		list(APPEND verific_data_files
+			include/verific/verilog_packages/std.sv ${YOSYS_VERIFIC_DIR}/verilog_packages/std.sv
 		)
 	endif()
-	target_include_directories(verific_merged PRIVATE
-		${YOSYS_VERIFIC_DIR}/containers
-		${YOSYS_VERIFIC_DIR}/database
-		${YOSYS_VERIFIC_DIR}/util
-		${YOSYS_VERIFIC_DIR}/hier_tree
-		${YOSYS_VERIFIC_DIR}/vhdl
-		${YOSYS_VERIFIC_DIR}/verilog
-	)
+	add_library(verific_source STATIC ${verific_sources})
+	target_include_directories(verific_source PRIVATE ${verific_include_dirs})
+	target_link_libraries(verific_source PUBLIC PkgConfig::zlib)
+	target_link_libraries(verific INTERFACE $<LINK_LIBRARY:WHOLE_ARCHIVE,verific_source>)
 else()
 	condition(ENABLE_VERIFIC_SILIMATE_EXTENSIONS OFF)
 endif()

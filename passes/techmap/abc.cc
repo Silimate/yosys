@@ -111,7 +111,26 @@ static const dict<std::string, std::string> builtin_gate_pins = {
 	{"XOR", "AB"}, {"XNOR", "AB"}, {"ANDNOT", "AB"}, {"ORNOT", "AB"}, {"AOI3", "ABC"},
 	{"OAI3", "ABC"}, {"AOI4", "ABCD"}, {"OAI4", "ABCD"}, {"MUX", "ABS"}, {"NMUX", "ABS"},
 	{"MUX4", "STABCD"}, {"MUX8", "STUABCDEFGH"}, {"MUX16", "STUVABCDEFGHIJKLMNOP"},
+	{"XOR3", "ABC"}, {"XNOR3", "ABC"}, {"XOR4", "ABCD"}, {"XNOR4", "ABCD"},
 };
+
+// SILIMATE: the wide XOR/XNOR gates, which map back to $reduce_xor/$reduce_xnor
+static const std::vector<std::string> builtin_wide_xors = {"XOR3", "XNOR3", "XOR4", "XNOR4"};
+
+// SILIMATE: genlib sum of products for the parity of `n` inputs A, B, ..., inverted for XNOR
+static std::string parity_sop(int n, bool xnor)
+{
+	std::string sop;
+	for (int m = 0; m < (1 << n); m++) {
+		if ((__builtin_popcount(m) % 2 == 0) != xnor)
+			continue;
+		sop += sop.empty() ? "(" : "+(";
+		for (int i = 0; i < n; i++)
+			sop += stringf("%s%s%c", i ? "*" : "", (m >> i) & 1 ? "" : "!", 'A' + i);
+		sop += ")";
+	}
+	return sop;
+}
 
 struct gate_t
 {
@@ -154,6 +173,9 @@ struct AbcConfig
 	int abc_max_node_retention_origins = 5; // number of node retention origins (default 5)
 	std::string signal_map_file;
 	std::string cdc_file;
+	// SILIMATE: -log, one stream for every run of the pass, each line written by one locked fprintf
+	std::string log_file;
+	FILE *log_out = nullptr;
 	dict<std::string, double> gate_delays; // SILIMATE: -gate_delays, "<gate>" or "<gate>.<pin>" -> delay
 
 	bool is_yosys_abc() const {
@@ -845,7 +867,7 @@ std::string add_echos_to_abc_cmd(std::string str)
 	return new_str;
 }
 
-std::string fold_abc_cmd(std::string str)
+static void log_abc_cmd(std::string str)
 {
 	std::string token, new_str = "          ";
 	int char_counter = 10;
@@ -854,14 +876,15 @@ std::string fold_abc_cmd(std::string str)
 		if (i < str.size())
 			token += str[i];
 		if (i == str.size() || str[i] == ';') {
-			if (char_counter + token.size() > 75)
-				new_str += "\n              ", char_counter = 14;
+			if (char_counter + token.size() > 75) {
+				log("%s\n", new_str);
+				new_str = "              ", char_counter = 14;
+			}
 			new_str += token, char_counter += token.size();
 			token.clear();
 		}
 	}
-
-	return new_str;
+	log("%s\n", new_str);
 }
 
 std::string replace_tempdir(std::string text, std::string_view global_tempdir_name, std::string_view per_run_tempdir_name, bool show_tempdir)
@@ -934,7 +957,7 @@ struct abc_output_filter
 			return;
 		}
 		if (ch == '\n') {
-			state.logs.log("ABC: %s\n", replace_tempdir(linebuf, global_tempdir_name, per_run_tempdir_name, show_tempdir));
+			emit(replace_tempdir(linebuf, global_tempdir_name, per_run_tempdir_name, show_tempdir));
 			got_cr = false, linebuf.clear();
 			return;
 		}
@@ -947,14 +970,24 @@ struct abc_output_filter
 	{
 		int pi, po;
 		if (sscanf(line.c_str(), "Start-point = pi%d.  End-point = po%d.", &pi, &po) == 2) {
-			state.logs.log("ABC: Start-point = pi%d (%s).  End-point = po%d (%s).\n",
+			emit(stringf("Start-point = pi%d (%s).  End-point = po%d (%s).",
 					pi, state.pi_map.count(pi) ? state.pi_map.at(pi).c_str() : "???",
-					po, state.po_map.count(po) ? state.po_map.at(po).c_str() : "???");
+					po, state.po_map.count(po) ? state.po_map.at(po).c_str() : "???"));
 			return;
 		}
 
 		for (char ch : line)
 			next_char(ch);
+	}
+
+	// SILIMATE: the log gets ABC's lines only once ABC exits, so -log writes each one as it comes
+	void emit(const std::string &text)
+	{
+		state.logs.log("ABC: %s\n", text);
+		if (state.config.log_out) {
+			fprintf(state.config.log_out, "%s\n", text.c_str());
+			fflush(state.config.log_out);
+		}
 	}
 };
 
@@ -1141,14 +1174,14 @@ void AbcModuleState::prepare_module(RTLIL::Design *design, RTLIL::Module *module
 		if (clk_sig.size() == 0)
 			log("No%s clock domain found. Not extracting any FF cells.\n", clk_str.empty() ? "" : " matching");
 		else {
-			log("Found%s %s clock domain: %s", clk_str.empty() ? "" : " matching", clk_polarity ? "posedge" : "negedge", log_signal(clk_sig));
+			std::string message = stringf("Found%s %s clock domain: %s", clk_str.empty() ? "" : " matching", clk_polarity ? "posedge" : "negedge", log_signal(clk_sig));
 			if (en_sig.size() != 0)
-				log(", enabled by %s%s", en_polarity ? "" : "!", log_signal(en_sig));
+				message += stringf(", enabled by %s%s", en_polarity ? "" : "!", log_signal(en_sig));
 			if (arst_sig.size() != 0)
-				log(", asynchronously reset by %s%s", arst_polarity ? "" : "!", log_signal(arst_sig));
+				message += stringf(", asynchronously reset by %s%s", arst_polarity ? "" : "!", log_signal(arst_sig));
 			if (srst_sig.size() != 0)
-				log(", synchronously reset by %s%s", srst_polarity ? "" : "!", log_signal(srst_sig));
-			log("\n");
+				message += stringf(", synchronously reset by %s%s", srst_polarity ? "" : "!", log_signal(srst_sig));
+			log("%s\n", message);
 		}
 	}
 
@@ -1407,7 +1440,7 @@ void RunAbcState::run(ConcurrentStack<AbcProcess> &process_pool)
 		string temp_stdouterr_name = stringf("%s/stdouterr.txt", per_run_tempdir_name);
 		FILE *temp_stdouterr_w = fopen(temp_stdouterr_name.c_str(), "w");
 		if (temp_stdouterr_w == NULL)
-			logs.log_error("ABC: cannot open a temporary file for output redirection");
+			logs.log_error("ABC: cannot open a temporary file for output redirection\n");
 		fflush(stdout);
 		fflush(stderr);
 		FILE *old_stdout = fopen(temp_stdouterr_name.c_str(), "r"); // need any fd for renumbering
@@ -1461,7 +1494,7 @@ void RunAbcState::run(ConcurrentStack<AbcProcess> &process_pool)
 					"source %s\n", tmp_script_name);
 			ret = write(process.to_child_pipe, cmd.c_str(), cmd.size());
 			if (ret != static_cast<int>(cmd.size())) {
-				logs.log_error("write failed");
+				logs.log_error("write failed\n");
 				return;
 			}
 			ret = read_until_abc_done(filt, process.from_child_pipe, logs) ? 0 : 1;
@@ -1544,6 +1577,14 @@ void emit_global_input_files(const AbcConfig &config)
 			fprintf(f, "GATE MUX    %d Y=(A*B)+(S*B)+(!S*A); %s\n", cell_cost.at(ID($_MUX_)), pins("MUX", "UNKNOWN").c_str());
 		if (config.enabled_gates.count("NMUX"))
 			fprintf(f, "GATE NMUX   %d Y=!((A*B)+(S*B)+(!S*A)); %s\n", cell_cost.at(ID($_NMUX_)), pins("NMUX", "UNKNOWN").c_str());
+		// SILIMATE: a wide XOR costs the XOR2 tree it replaces, so only its delay can pick it
+		for (auto &gate : builtin_wide_xors)
+			if (config.enabled_gates.count(gate)) {
+				int n = GetSize(builtin_gate_pins.at(gate));
+				bool xnor = gate[1] == 'N';
+				fprintf(f, "GATE %-6s %d Y=%s; %s\n", gate.c_str(), (n - 1) * cell_cost.at(xnor ? ID($_XNOR_) : ID($_XOR_)),
+						parity_sop(n, xnor).c_str(), pins(gate, "UNKNOWN").c_str());
+			}
 		if (config.map_mux4)
 			fprintf(f, "GATE MUX4   %d Y=(!S*!T*A)+(S*!T*B)+(!S*T*C)+(S*T*D); %s\n", 2*cell_cost.at(ID($_MUX_)), pins("MUX4", "UNKNOWN").c_str());
 		if (config.map_mux8)
@@ -1763,6 +1804,20 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 					cell->setPort(name, module->wire(remapped_name));
 				}
 				cell->add_strpool_attribute(ID::src, src_pool); // SILIMATE: set src attribute from wire pool
+				design->select(module, cell);
+				continue;
+			}
+			// SILIMATE: there is no 3- or 4-input XOR gate cell, so a wide XOR comes back as a reduction
+			if (c->type.in(ID(XOR3), ID(XNOR3), ID(XOR4), ID(XNOR4))) {
+				RTLIL::SigSpec sig_a;
+				for (auto name : {ID::A, ID::B, ID::C, ID::D})
+					if (c->hasPort(name))
+						sig_a.append(module->wire(remap_name(c->getPort(name).as_wire()->name)));
+				RTLIL::SigSpec sig_y = module->wire(remap_name(c->getPort(ID::Y).as_wire()->name));
+				RTLIL::Cell *cell = c->type.in(ID(XNOR3), ID(XNOR4)) ? module->addReduceXnor(remap_name(c->name), sig_a, sig_y) :
+						module->addReduceXor(remap_name(c->name), sig_a, sig_y);
+				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
+				cell->add_strpool_attribute(ID::src, src_pool);
 				design->select(module, cell);
 				continue;
 			}
@@ -2020,19 +2075,19 @@ struct AbcPass : public Pass {
 		log("        if no -script parameter is given, the following scripts are used:\n");
 		log("\n");
 		log("        for -liberty/-genlib without -constr:\n");
-		log("%s\n", fold_abc_cmd(ABC_COMMAND_LIB));
+		log_abc_cmd(ABC_COMMAND_LIB);
 		log("\n");
 		log("        for -liberty/-genlib with -constr:\n");
-		log("%s\n", fold_abc_cmd(ABC_COMMAND_CTR));
+		log_abc_cmd(ABC_COMMAND_CTR);
 		log("\n");
 		log("        for -lut/-luts (only one LUT size):\n");
-		log("%s\n", fold_abc_cmd(ABC_COMMAND_LUT "; lutpack -S 1"));
+		log_abc_cmd(ABC_COMMAND_LUT "; lutpack -S 1");
 		log("\n");
 		log("        for -lut/-luts (different LUT sizes):\n");
-		log("%s\n", fold_abc_cmd(ABC_COMMAND_LUT));
+		log_abc_cmd(ABC_COMMAND_LUT);
 		log("\n");
 		log("        otherwise:\n");
-		log("%s\n", fold_abc_cmd(ABC_COMMAND_DFL));
+		log_abc_cmd(ABC_COMMAND_DFL);
 		log("\n");
 		log("    -liberty <file>\n");
 		log("        generate netlists for the specified cell library (using the liberty\n");
@@ -2087,8 +2142,10 @@ struct AbcPass : public Pass {
 		log("        Map to the specified list of gate types. Supported gates types are:\n");
 		//   |---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|
 		log("           AND, NAND, OR, NOR, XOR, XNOR, ANDNOT, ORNOT, MUX,\n");
-		log("           NMUX, AOI3, OAI3, AOI4, OAI4.\n");
+		log("           NMUX, AOI3, OAI3, AOI4, OAI4, XOR3, XNOR3, XOR4, XNOR4.\n");
 		log("        (The NOT gate is always added to this list automatically.)\n");
+		log("        No alias includes the wide XOR3, XNOR3, XOR4 and XNOR4, which come back\n");
+		log("        as $reduce_xor and $reduce_xnor cells.\n");
 		log("\n");
 		log("        The following aliases can be used to reference common sets of gate\n");
 		log("        types:\n");
@@ -2158,6 +2215,12 @@ struct AbcPass : public Pass {
 		log("    -cdc_map <file>\n");
 		log("        write a mapping of signals that cross clock domain boundaries.\n");
 		log("        each line lists a signal and the domain indices it bridges.\n");
+		log("\n");
+		log("    -log <file>\n");
+		log("        write ABC's output to <file> a line at a time, as ABC prints it.\n");
+		log("        the log only gets these lines once ABC exits, so a run that is\n");
+		log("        killed while ABC is running leaves them in <file> alone. A build\n");
+		log("        that links ABC into yosys writes them only once ABC returns.\n");
 		log("\n");
 		log("    -reserved_cores <num>\n");
 		log("        number of CPU cores to reserve for the main thread and other work.\n");
@@ -2305,7 +2368,7 @@ struct AbcPass : public Pass {
 			}
 			if (arg == "-g" && argidx+1 < args.size()) {
 				if (g_arg_from_cmd)
-					log_cmd_error("Can only use -g once. Please combine.");
+					log_cmd_error("Can only use -g once. Please combine.\n");
 				g_arg = args[++argidx];
 				g_argidx = argidx;
 				g_arg_from_cmd = true;
@@ -2365,6 +2428,10 @@ struct AbcPass : public Pass {
 			}
 			if (arg == "-cdc_map" && argidx+1 < args.size()) {
 				config.cdc_file = args[++argidx];
+				continue;
+			}
+			if (arg == "-log" && argidx+1 < args.size()) {
+				config.log_file = args[++argidx];
 				continue;
 			}
 			if (arg == "-liberty_args" && argidx+1 < args.size()) {
@@ -2456,6 +2523,7 @@ struct AbcPass : public Pass {
 				if (g == "OAI3") goto ok_gate;
 				if (g == "AOI4") goto ok_gate;
 				if (g == "OAI4") goto ok_gate;
+				if (std::count(builtin_wide_xors.begin(), builtin_wide_xors.end(), g)) goto ok_gate; // SILIMATE
 				if (g == "simple") {
 					gate_list.push_back("AND");
 					gate_list.push_back("OR");
@@ -2545,7 +2613,7 @@ struct AbcPass : public Pass {
 				if (g_arg_from_cmd)
 					cmd_error(args, g_argidx, stringf("Unsupported gate type: %s", g));
 				else
-					log_cmd_error("Unsupported gate type: %s", g);
+					log_cmd_error("Unsupported gate type: %s\n", g);
 			ok_gate:
 				gate_list.push_back(g);
 			ok_alias:
@@ -2581,6 +2649,15 @@ struct AbcPass : public Pass {
 		}
 
 		emit_global_input_files(config);
+
+		// SILIMATE: -log, closed once the worker threads, declared after it, have joined
+		std::unique_ptr<FILE, decltype(&fclose)> log_out(nullptr, fclose);
+		if (!config.log_file.empty()) {
+			log_out.reset(fopen(config.log_file.c_str(), "wt"));
+			if (!log_out)
+				log_warning("Opening %s for writing failed: %s\n", config.log_file, strerror(errno));
+			config.log_out = log_out.get();
+		}
 
 		// SILIMATE: -max_threads (-1 = no limit, 0 = main thread only) and -reserved_cores
 		int max_threads = config.max_threads < 0 ? INT_MAX : config.max_threads;

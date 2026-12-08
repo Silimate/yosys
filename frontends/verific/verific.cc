@@ -60,6 +60,9 @@ USING_YOSYS_NAMESPACE
 #include "VeriExpression.h"
 #include "VeriScope.h"
 #include "VeriId.h"
+#include "VeriModuleItem.h"
+#include "VeriVisitor.h"
+#include "VeriBaseValue_Stat.h" // SILIMATE
 #endif
 
 #ifdef VERIFIC_VHDL_SUPPORT
@@ -136,6 +139,9 @@ vector<string> verific_force_ram_signals;
 
 // SILIMATE: module names to elaborate as blackboxes (keep ports, skip body)
 static pool<std::string> verific_compile_as_blackbox;
+static int verific_promote_params_min; // SILIMATE: see param_ports.cc
+int verific_promote_params(const Array *veri_modules, const Array *vhdl_units, const Map *parameters, int min_variants);
+int verific_resolve_class_type_params(); // SILIMATE: see class_type_params.cc
 
 static unsigned compile_as_blackbox_cb(const char *module_name)
 {
@@ -214,6 +220,438 @@ static void dump_verific_file_closure(const char *output_path, Array *file_names
 	json.entry_json("files", Json(files_json));
 	json.end_object();
 }
+
+// SILIMATE: the modules a parse tree instantiates, in any generate branch
+struct VerificInstantiatedModules : public VeriVisitor
+{
+	std::set<std::string> names;
+	void VERI_VISIT(VeriModuleInstantiation, node) override
+	{
+		if (const char *name = node.GetModuleName())
+			names.insert(name);
+	}
+};
+
+// SILIMATE: write each analyzed module's file, ports and instantiated modules, unelaborated
+static void dump_verific_modules(const char *output_path)
+{
+	PrettyJson json;
+	if (!json.write_to_file(output_path))
+		log_cmd_error("Cannot write modules '%s'.\n", output_path);
+	json.begin_object();
+	MapIter mi;
+	VeriModule *veri_module;
+	FOREACH_VERILOG_MODULE(mi, veri_module) {
+		if (veri_module->GetClassId() != ID_VERIMODULE)
+			continue; // packages, interfaces, primitives, ...
+		Json::array ports;
+		unsigned i;
+		VeriIdDef *port;
+		FOREACH_ARRAY_ITEM(veri_module->GetPorts(), i, port)
+			if (port && port->Name())
+				ports.push_back(std::string(port->Name()));
+		VerificInstantiatedModules instances;
+		veri_module->Accept(instances);
+		const char *file = LineFile::GetFileName(veri_module->Linefile());
+		json.entry_json(veri_module->GetName(), Json::object{
+			{"file", file ? file : ""},
+			{"ports", ports},
+			{"instances", Json::array(instances.names.begin(), instances.names.end())},
+		});
+	}
+	json.end_object();
+}
+
+// SILIMATE: write a module's port declarations, unelaborated, so they compile on their own; see
+// "verific -dump-ports"
+struct VerificPortWriter
+{
+	// A declaration's type: its keyword or inline body, and its packed and unpacked dimensions
+	struct Type {
+		std::string core, packed, unpacked;
+	};
+
+	std::vector<VeriTreeNode *> declarations;
+	pool<VeriTreeNode *> listed;
+
+	static std::string join(std::initializer_list<std::string> words)
+	{
+		std::string out;
+		for (auto &word : words)
+			if (!word.empty())
+				out += (out.empty() ? "" : " ") + word;
+		return out;
+	}
+
+	static std::string identifier(const char *name)
+	{
+		std::ostringstream out;
+		VeriTreeNode::PrintIdentifier(out, name);
+		return out.str();
+	}
+
+	static std::string token(unsigned id)
+	{
+		return id ? VeriTreeNode::PrintToken(id) : "";
+	}
+
+	static std::string where(VeriTreeNode *node)
+	{
+		linefile_type linefile = node ? node->Linefile() : nullptr;
+		return linefile ? stringf("%s:%d", LineFile::GetFileName(linefile), LineFile::GetLineNo(linefile)) : "?";
+	}
+
+	static std::string bound(VeriExpression *expr)
+	{
+		VeriBaseValue *value = expr->StaticEvaluate(0, nullptr);
+		if (!value || value->HasXZ() || value->Type() == VeriBaseValue::REAL) {
+			delete value;
+			log_cmd_error("Cannot evaluate the dimension at %s.\n", where(expr).c_str());
+		}
+		std::string out = std::to_string(value->Get64bitInteger());
+		delete value;
+		return out;
+	}
+
+	static std::string dims(VeriRange *range)
+	{
+		std::string out;
+		for (; range; range = range->GetNext()) {
+			if (!range->GetLeft())
+				log_cmd_error("The dimension at %s has no bound.\n", where(range).c_str());
+			out += "[" + bound(range->GetLeft()) + (range->GetRight() ? ":" + bound(range->GetRight()) : "") + "]";
+		}
+		return out;
+	}
+
+	// Whether named type `data_type` can be written as what it names: not an enum, a class or an
+	// unpacked struct or union, nor a packed one with an unnamed enum member, as a type of the same
+	// shape but another declaration doesn't connect to one of those
+	static bool writable_inline(VeriDataType *data_type, bool member = false)
+	{
+		VeriDataType *base = data_type ? data_type->GetBaseDataType() : nullptr;
+		if (!base || base->IsClassType())
+			return false;
+		if (base->IsEnum())
+			return member && data_type->IsTypeRef();
+		if (!base->IsStructUnionType())
+			return true;
+		if (!base->IsPacked())
+			return member && data_type->IsTypeRef();
+		unsigned i;
+		VeriModuleItem *decl;
+		FOREACH_ARRAY_ITEM(base->GetDecls(), i, decl)
+			if (!writable_inline(decl->GetDataType(), true))
+				return false;
+		return true;
+	}
+
+	// The package declaring `id`; the compilation unit, if it declares it there
+	static VeriModule *declaring(VeriIdDef *id)
+	{
+		MapIter li, mi;
+		VeriLibrary *library;
+		VeriModule *unit;
+		FOREACH_VERILOG_LIBRARY(li, library)
+			FOREACH_VERILOG_MODULE_IN_LIBRARY(library, mi, unit)
+				if (unit->IsPackage() && unit->GetScope() && unit->GetScope()->FindLocal(id->Name()) == id)
+					return unit;
+		return nullptr;
+	}
+
+	// List package or interface `unit` after the packages it uses and the interfaces it instantiates.
+	// The compilation unit, which every unit uses, is listed only from qualified(), and then whole,
+	// since which of its items a type needs isn't tracked
+	void list(VeriModule *unit)
+	{
+		if (listed.count(unit))
+			return;
+		listed.insert(unit);
+		VerificInstantiatedModules instances;
+		unit->Accept(instances);
+		for (auto &name : instances.names) {
+			VeriModule *instance = veri_file::GetModule(name.c_str(), 1, unit->GetLibrary()->GetName());
+			if (instance && instance->IsInterface())
+				list(instance);
+		}
+		SetIter si;
+		VeriScope *used;
+		if (unit->GetScope() && unit->GetScope()->GetUsing())
+			FOREACH_SET_ITEM(unit->GetScope()->GetUsing(), si, &used) {
+				VeriModule *package = used->GetOwner() && used->GetOwner()->IsPackage() ? used->GetOwner()->GetModule() : nullptr;
+				if (package && !package->IsRootModule())
+					list(package);
+			}
+		if (!unit->IsRootModule()) {
+			declarations.push_back(unit);
+			return;
+		}
+		unsigned i;
+		VeriModuleItem *item;
+		FOREACH_ARRAY_ITEM(unit->GetModuleItems(), i, item)
+			if (item)
+				declarations.push_back(item);
+	}
+
+	// The name of type `id` outside the design: <package>::<id>, or <id> for the compilation unit's;
+	// lists what declares it
+	std::string qualified(VeriIdDef *id)
+	{
+		VeriModule *unit = declaring(id);
+		if (!unit)
+			log_cmd_error("Cannot find where type '%s' is declared.\n", id->Name());
+		list(unit);
+		return unit->IsRootModule() ? identifier(id->Name()) : identifier(unit->Name()) + "::" + identifier(id->Name());
+	}
+
+	Type type(VeriDataType *data_type)
+	{
+		if (!data_type)
+			return {};
+		if (data_type->IsTypeRef())
+			return named(data_type);
+		if (data_type->IsNetDataType()) {
+			// Its dimensions are its data type's
+			Type of = type(data_type->GetDataType());
+			return {join({token(data_type->GetType()), of.core}), of.packed, of.unpacked};
+		}
+		std::string sign = token(data_type->GetSigning());
+		if (data_type->IsStructUnionType()) {
+			if (!data_type->IsPacked())
+				log_cmd_error("The unpacked struct or union at %s has no name.\n", where(data_type).c_str());
+			std::string body = join({data_type->IsUnionType() ? "union" : "struct", "packed", sign}) + " {";
+			unsigned i, j;
+			VeriModuleItem *decl;
+			VeriIdDef *member;
+			FOREACH_ARRAY_ITEM(data_type->GetDecls(), i, decl) {
+				Type of = type(decl->GetDataType());
+				FOREACH_ARRAY_ITEM(decl->GetIds(), j, member)
+					body += " " + join({of.core, of.packed, identifier(member->Name())}) + ";";
+			}
+			return {body + " }", dims(data_type->GetDimensions()), ""};
+		}
+		if (data_type->IsEnum())
+			log_cmd_error("The enum at %s has no name.\n", where(data_type).c_str());
+		return {join({token(data_type->GetType()), sign}),
+				dims(data_type->GetDimensions()), ""};
+	}
+
+	Type named(VeriDataType *ref)
+	{
+		VeriIdDef *id = ref->GetTypeName() ? ref->GetTypeName()->GetId() : nullptr;
+		if (!id)
+			log_cmd_error("Cannot resolve the type at %s.\n", where(ref).c_str());
+		std::string packed = dims(ref->GetDimensions());
+		// A type parameter stands for its default, which -chparam can't set
+		if (!id->IsParam() && !writable_inline(ref))
+			return {qualified(id), packed, ""};
+		Type of = type(id->GetDataType());
+		return {of.core, packed + of.packed, dims(id->GetDimensions()) + of.unpacked};
+	}
+
+	// Declaration `node` as its source writes it, else as Verific prints it: where a directive or
+	// macro is, which would compile differently apart from the design
+	static std::string text(VeriTreeNode *node)
+	{
+		std::string out;
+#ifdef VERIFIC_LINEFILE_INCLUDES_COLUMNS
+		linefile_type from = node->StartingLinefile(), to = node->EndingLinefile();
+		std::ifstream file(LineFile::GetFileName(from));
+		std::string line;
+		for (unsigned n = 1; std::getline(file, line) && n <= to->GetRightLine(); n++) {
+			if (n < from->GetLeftLine())
+				continue;
+			unsigned start = n == from->GetLeftLine() ? from->GetLeftCol() - 1 : 0;
+			unsigned stop = n == to->GetRightLine() ? to->GetRightCol() - 1 : line.size();
+			out += line.substr(start, stop - start) + (n == to->GetRightLine() ? "" : "\n");
+		}
+#endif
+		if (!out.empty() && out.find('`') == std::string::npos)
+			return out;
+		std::ostringstream printed;
+		node->PrettyPrint(printed, 0);
+		return printed.str();
+	}
+
+	// Names are escaped where they are keywords of SystemVerilog, whatever was analyzed last
+	struct SystemVerilog {
+		unsigned mode = veri_file::GetAnalysisMode();
+		SystemVerilog() { veri_file::SetAnalysisMode(veri_file::SYSTEM_VERILOG); }
+		~SystemVerilog() { veri_file::SetAnalysisMode(mode); }
+	};
+
+	void write(VeriModule *module, const char *filename)
+	{
+		SystemVerilog system_verilog;
+		if (module->IsPackage() || module->IsInterface() || module->IsConfiguration())
+			log_cmd_error("'%s' is not a module.\n", module->Name());
+		// Each port must be declared under its own name: Verific types a renamed port (.q(x)) or an
+		// expression port (x[1:0]) from the expression, which isn't written
+		unsigned i;
+		VeriExpression *connect;
+		FOREACH_ARRAY_ITEM(module->GetPortConnects(), i, connect)
+			if (!connect || (connect->GetClassId() != ID_VERIANSIPORTDECL && !connect->IsIdRef()))
+				log_cmd_error("The port at %s isn't a declaration of its own.\n", where(connect).c_str());
+		Json::array ports;
+		VeriIdDef *port;
+		FOREACH_ARRAY_ITEM(module->GetPorts(), i, port) {
+			if (port->IsNamedPort())
+				log_cmd_error("The port at %s isn't a declaration of its own.\n", where(port).c_str());
+			std::string name = identifier(port->Name()) + dims(port->GetDimensions());
+			// Elaboration resolves an interface port's type: written as declared, its interface listed
+			if (port->IsInterfacePort()) {
+				if (port->IsGenericInterfacePort() || !port->GetDataType())
+					log_cmd_error("Port '%s' has no interface type of its own.\n", port->Name());
+				VeriName *type_name = port->GetDataType()->GetTypeName();
+				VeriName *interface_name = type_name && type_name->GetPrefix() ? type_name->GetPrefix() : type_name;
+				VeriModule *unit = interface_name ? veri_file::GetModule(interface_name->GetName(), 1, module->GetLibrary()->GetName()) : nullptr;
+				if (!unit)
+					log_cmd_error("Cannot find the interface of port '%s'.\n", port->Name());
+				list(unit);
+				std::ostringstream written;
+				port->GetDataType()->PrintTypeWithoutDim(written);
+				ports.push_back(join({written.str(), name}));
+				continue;
+			}
+			Type of = type(port->GetDataType());
+			ports.push_back(join({token(port->Dir()), of.core, of.packed,
+					name + of.unpacked}));
+		}
+		Json::array texts;
+		for (auto node : declarations)
+			texts.push_back(text(node));
+		PrettyJson json;
+		if (!json.write_to_file(filename))
+			log_cmd_error("Cannot open '%s' for writing.\n", filename);
+		json.begin_object();
+		json.entry_json("ports", Json(ports));
+		json.entry_json("declarations", Json(texts));
+		json.end_object();
+	}
+};
+
+// SILIMATE: sets module parameters while the ports are written, and puts their defaults back when
+// destroyed, even on an error, as later commands read the same parse tree
+struct VerificParamOverrides
+{
+	std::vector<std::pair<VeriIdDef *, VeriExpression *>> defaults;
+
+	void set(VeriModule *module, const std::string &name, const std::string &value)
+	{
+		VeriIdDef *id = module->GetScope() ? module->GetScope()->FindLocal(name.c_str()) : nullptr;
+		if (!id || !id->IsParam() || id->IsLocalParam() || id->IsType())
+			log_cmd_error("Module '%s' has no parameter '%s' that -chparam can set.\n", module->Name(), name.c_str());
+		VeriExpression *expr = veri_file::AnalyzeExpr(value.c_str(), veri_file::SYSTEM_VERILOG, 0, module->GetScope());
+		if (!expr)
+			log_cmd_error("Cannot read '%s' as a value of parameter '%s'.\n", value.c_str(), name.c_str());
+		defaults.emplace_back(id, id->TakeInitialValue());
+		id->SetInitialValue(expr);
+	}
+
+	~VerificParamOverrides()
+	{
+		for (auto it = defaults.rbegin(); it != defaults.rend(); ++it) {
+			delete it->first->TakeInitialValue();
+			it->first->SetInitialValue(it->second);
+		}
+	}
+};
+
+// SILIMATE: writes the type a type parameter resolved to, from its TypeRange alone, as SystemVerilog
+// that compiles in any scope: {"type": <packed type>, "unpacked": <unpacked dimensions>}, to declare
+// as "typedef <type> T <unpacked>;", or {"why": <what it is>} for a type it can't write that way.
+// An enum is written as its base type, as an enum written out would declare its literals again.
+// Known limits, of types no synthesizable port has: a queue, dynamic or associative array has the
+// TypeRange of an unpacked [0:0], a typedef of an event that of a logic, and a tagged union that of
+// a plain union, as which it is written
+struct VerificTypeWriter
+{
+	std::string why;
+
+	std::string refuse(const std::string &reason)
+	{
+		if (why.empty())
+			why = reason;
+		return "";
+	}
+
+	static std::string range(const TypeRange *tr)
+	{
+		return stringf("[%d:%d]", tr->LeftRangeBound(), tr->RightRangeBound());
+	}
+
+	// The range of an enum's base type or of an integral scalar. A scalar's TypeRange is named after
+	// its typedef, so only a built-in integral keyword proves it integral, unless it is `integral`:
+	// in a packed struct, union or array, where it is integral anyway. Else a type of 0, 32 or 64
+	// bits may be a string, a real, a chandle or a class handle
+	std::string bits(const TypeRange *tr, bool integral)
+	{
+		if (tr->IsTypeEnum())
+			return tr->HasBaseIndex() || tr->LeftRangeBound() != tr->RightRangeBound() ? range(tr) : "";
+		static const pool<std::string> keywords = {"logic", "bit", "reg", "byte", "shortint", "int", "integer", "longint", "time"};
+		static const pool<std::string> others = {"real", "shortreal", "realtime", "string", "event", "chandle"};
+		std::string name = tr->GetTypeName() ? tr->GetTypeName() : "";
+		int width = tr->LeftRangeBound() - tr->RightRangeBound() + 1;
+		if (others.count(name))
+			return refuse("type " + name);
+		if (!integral && !keywords.count(name) && (width < 1 || width == 32 || width == 64))
+			return refuse(stringf("type %s, which may not be integral", name.c_str()));
+		return width > 1 ? range(tr) : "";
+	}
+
+	std::string aggregate(const TypeRange *tr)
+	{
+		bool packed = tr->IsPackedDimensionRange();
+		std::string body = VerificPortWriter::join({tr->IsTypeVerilogUnion() ? "union" : "struct",
+				packed ? "packed" : "", tr->IsRangeSigned() ? "signed" : ""}) + " {";
+		MapIter mi;
+		const char *name;
+		TypeRange *member;
+		FOREACH_MAP_ITEM(tr->GetElementTypeRangeMap(), mi, &name, &member) {
+			std::string unpacked;
+			std::string member_type = type(member, unpacked, packed);
+			body += " " + VerificPortWriter::join({member_type, VerificPortWriter::identifier(name) + unpacked}) + ";";
+		}
+		return body + " }";
+	}
+
+	// The packed type of `tr`, its unpacked dimensions appended to `unpacked`; `integral` in a packed
+	// struct or union
+	std::string type(const TypeRange *tr, std::string &unpacked, bool integral = false)
+	{
+		std::string packed;
+		std::vector<bool> signs; // of each packed level, outermost first
+		for (; tr && tr->IsTypeArray(); tr = tr->GetNext())
+			if (tr->IsPackedDimensionRange()) {
+				packed += range(tr);
+				signs.push_back(tr->IsRangeSigned());
+			} else
+				unpacked += range(tr);
+		if (!tr)
+			return refuse("a type of another kind");
+		// A struct or union carries its own signing, which a packed array of it doesn't take
+		if (tr->IsTypeVerilogStructure() || tr->IsTypeVerilogUnion())
+			return VerificPortWriter::join({aggregate(tr), packed});
+		if (!tr->IsTypeScalar() && !tr->IsTypeEnum())
+			return refuse("an interface or a type of another kind");
+		std::string own = bits(tr, integral || !packed.empty());
+		signs.push_back(tr->IsRangeSigned());
+		// Written as logic, only the whole can be signed: its outermost level
+		if (!signs[0] && std::find(signs.begin(), signs.end(), true) != signs.end())
+			return refuse("a packed array of signed elements");
+		return VerificPortWriter::join({"logic", signs[0] ? "signed" : "", packed + own});
+	}
+
+	Json write(const TypeRange *tr)
+	{
+		VerificPortWriter::SystemVerilog system_verilog;
+		std::string unpacked;
+		std::string packed = type(tr, unpacked);
+		if (!why.empty())
+			return Json::object{{"why", why}};
+		return Json::object{{"type", packed}, {"unpacked", unpacked}};
+	}
+};
 #endif
 
 const char *get_message_type(msg_type_t msg_type)
@@ -1690,6 +2128,11 @@ void VerificImporter::merge_past_ffs(pool<RTLIL::Cell*> &candidates)
 		merge_past_ffs_clock(it.second, it.first.first, it.first.second);
 }
 
+// SILIMATE: a module's name spells out its parameter values, a type parameter's whole type
+// included, so nested type parameters can make it megabytes long
+static const size_t max_module_name_size = 4096;
+static const size_t long_module_name_prefix = 256;
+
 static std::string sha1_if_contain_spaces(std::string str)
 {
 	if(str.find_first_of(' ') != std::string::npos) {
@@ -1702,6 +2145,9 @@ static std::string sha1_if_contain_spaces(std::string str)
 			return sha1(str);
 		}
 	}
+	// SILIMATE: keep the start of a very long name, then a hash of all of it
+	if (str.size() > max_module_name_size)
+		return str.substr(0, long_module_name_prefix) + "$" + sha1(str);
 	return str;
 }
 
@@ -1786,6 +2232,7 @@ void VerificImporter::import_netlist(RTLIL::Design *design, Netlist *nl, std::ma
 {
 	std::string netlist_name = nl->GetAtt(" \\top") || is_blackbox(nl) ? nl->CellBaseName() : nl->Owner()->Name();
 	std::string module_name = netlist_name;
+	std::string long_name; // SILIMATE: the whole name, when it is too long to keep
 
 	if (nl->IsOperator() || nl->IsPrimitive()) {
 		module_name = "$verific$" + module_name;
@@ -1795,6 +2242,8 @@ void VerificImporter::import_netlist(RTLIL::Design *design, Netlist *nl, std::ma
 			module_name += nl->Name();
 			module_name += ")";
 		}
+		if (module_name.size() > max_module_name_size)
+			long_name = module_name;
 		module_name = "\\" + sha1_if_contain_spaces(module_name);
 	}
 
@@ -1823,6 +2272,32 @@ void VerificImporter::import_netlist(RTLIL::Design *design, Netlist *nl, std::ma
 	if (design->has(module_name)) {
 		if (!nl->IsOperator() && !is_blackbox(nl))
 			log_cmd_error("Re-definition of module `%s'.\n", netlist_name);
+		// SILIMATE: a blackbox is named without its parameters, so one box stands for every
+		// parameter set; give it the ports each set adds (a split array's elements) or widens
+		RTLIL::Module *box = design->module(module_name);
+		if (!nl->IsOperator() && box->get_bool_attribute(ID::blackbox) &&
+				box->get_string_attribute(ID(library)) == nl->Owner()->Owner()->Name()) {
+			RTLIL::Design scratch;
+			VerificImporter importer(mode_gates, mode_keep, mode_nosva, mode_sva_continue, mode_names, mode_verific, mode_autocover, mode_fullinit);
+			std::map<std::string,Netlist*> todo;
+			importer.import_netlist(&scratch, nl, todo, norename);
+			RTLIL::Module *other = scratch.module(module_name);
+			int changed = 0, base = GetSize(box->ports);
+			for (auto name : other->ports) {
+				RTLIL::Wire *theirs = other->wire(name), *ours = box->wire(name);
+				if (!ours)
+					box->addWire(name, theirs)->port_id += base;
+				else if (ours->port_id && ours->width < theirs->width)
+					ours->width = theirs->width;
+				else
+					continue;
+				changed++;
+			}
+			if (changed) {
+				log("Merged %d new or wider port(s) of %s into blackbox module %s.\n", changed, nl->Owner()->Name(), log_id(box));
+				box->fixup_ports();
+			}
+		}
 		return;
 	}
 
@@ -1842,6 +2317,10 @@ void VerificImporter::import_netlist(RTLIL::Design *design, Netlist *nl, std::ma
 	if (module->name.isPublic())
 		module->set_string_attribute(ID::hdlname, nl->CellBaseName());
 	module->set_string_attribute(ID(library), nl->Owner()->Owner()->Name());
+	// SILIMATE: the whole name, kept once: an attribute would be copied with the module, and into
+	// each $scopeinfo cell flatten makes from it
+	if (!long_name.empty())
+		design->scratchpad_set_string("verific.long_name." + module->name.unescape(), long_name);
 #ifdef VERIFIC_VHDL_SUPPORT
 	if (nl->IsFromVhdl()) {
 		NameSpace name_space(0);
@@ -1852,12 +2331,21 @@ void VerificImporter::import_netlist(RTLIL::Design *design, Netlist *nl, std::ma
 	const char *param_name ;
 	const char *param_value ;
 	MapIter mi;
+	Json::object type_params;
 	FOREACH_PARAMETER_OF_NETLIST(nl, mi, param_name, param_value) {
 		module->avail_parameters(RTLIL::escape_id(param_name));
 		const TypeRange *tr = nl->GetTypeRange(param_name) ;
 		const char* type_name = (tr) ? tr->GetTypeName() : nullptr;
 		module->parameter_default_values[RTLIL::escape_id(param_name)] = verific_const(type_name, param_value, nl);
+#ifdef VERIFIC_SYSTEMVERILOG_SUPPORT
+		// SILIMATE: a type parameter's value is its actual's text, which may not resolve where the
+		// module is, so the type it resolved to is written out too
+		if (tr && tr->IsTypeParameterType())
+			type_params[param_name] = nl->IsFromVerilog() ? VerificTypeWriter().write(tr) : Json::object{{"why", "a VHDL type"}};
+#endif
 	}
+	if (!type_params.empty())
+		module->set_string_attribute(ID(type_params), Json(type_params).dump());
 
 	SetIter si;
 	MapIter mi2;
@@ -2562,7 +3050,8 @@ void VerificImporter::import_netlist(RTLIL::Design *design, Netlist *nl, std::ma
 	import_verific_cells:
 		std::string inst_type = is_blackbox(inst->View()) ? inst->View()->CellBaseName() : inst->View()->Owner()->Name();
 
-		nl_todo[inst_type] = inst->View();
+		// SILIMATE: queue a blackbox's every parameter set, which import_netlist merges into one box
+		nl_todo[inst->View()->Owner()->Name()] = inst->View();
 
 		if (inst->View()->IsOperator() || inst->View()->IsPrimitive()) {
 			inst_type = "$verific$" + inst_type;
@@ -3006,7 +3495,15 @@ struct VerificExtNets
 			string name = stringf("___extnets_%d", portname_cnt++);
 			Port *new_port = new Port(name.c_str(), drive_up ? DIR_OUT : DIR_IN);
 			nl->Add(new_port);
-			nl->Buf(net)->Connect(new_port);
+			if (drive_up)
+				nl->Buf(net)->Connect(new_port);
+			else {
+				// SILIMATE: an input port drives net through the buffer, not the other way round
+				Net *port_net = new Net(name.c_str());
+				nl->Add(port_net);
+				port_net->Connect(new_port);
+				nl->Buf(port_net, 0, net);
+			}
 
 			// create new Net in up Netlist
 			Net *new_net = final_net;
@@ -3277,6 +3774,7 @@ void import_all(const char* work, std::map<std::string,Netlist*> *nl_todo, Map *
 {
 #ifdef VERIFIC_SYSTEMVERILOG_SUPPORT
 	apply_force_ram_signals(work); // SILIMATE
+	verific_resolve_class_type_params(); // SILIMATE: C#(A)::x reached through C's type parameter
 #endif
 #ifdef YOSYSHQ_VERIFIC_EXTENSIONS
 	save_blackbox_msg_state();
@@ -3349,6 +3847,7 @@ std::set<std::string> import_tops(const char* work, std::map<std::string,Netlist
 
 #ifdef VERIFIC_SYSTEMVERILOG_SUPPORT
 	apply_force_ram_signals(work); // SILIMATE
+	verific_resolve_class_type_params(); // SILIMATE: C#(A)::x reached through C's type parameter
 #endif
 
 #ifdef VERIFIC_VHDL_SUPPORT
@@ -3450,6 +3949,8 @@ std::set<std::string> import_tops(const char* work, std::map<std::string,Netlist
 		}
 #endif
 #ifdef VERIFIC_HIER_TREE_SUPPORT
+		if (verific_promote_params_min > 0) // SILIMATE
+			verific_promote_params(&veri_modules, &vhdl_units, parameters, verific_promote_params_min);
 		if (show_message)
 			log("Running hier_tree::Elaborate().\n");
 		netlists = hier_tree::Elaborate(&veri_modules, &vhdl_units, parameters);
@@ -3536,6 +4037,7 @@ void verific_cleanup()
 	verific_libexts.clear();
 	verific_force_ram_signals.clear(); // SILIMATE
 	verific_compile_as_blackbox.clear(); // SILIMATE
+	verific_promote_params_min = 0; // SILIMATE
 #endif
 	verific_import_pending = false;
 }
@@ -3565,6 +4067,12 @@ void verific_setup()
 	// RuntimeFlags::SetVar("veri_extract_multiport_rams", 1); // SILIMATE: control this externally
 	// RuntimeFlags::SetVar("veri_allow_any_ram_in_loop", 1);  // SILIMATE: control this externally
 	RuntimeFlags::SetVar("veri_replace_const_exprs", 1);
+	// SILIMATE: accept code other tools accept: white space after a macro's
+	// continuation backslash, and checker as a name
+	RuntimeFlags::SetVar("veri_allow_whitespace_after_backslash_in_multi_line_macro", 1);
+#ifdef SILIMATE_VERIFIC_EXTENSIONS
+	RuntimeFlags::SetVar("veri_allow_checker_as_name", 1);
+#endif
 #endif
 #ifdef VERIFIC_VHDL_SUPPORT
 	RuntimeFlags::SetVar("vhdl_extract_dualport_rams", 0);
@@ -3815,9 +4323,10 @@ static std::string elaborate_and_import(Design *design, const std::map<std::stri
 
 		// SILIMATE: use Verific optimizations
 		if (verific_opt) {
-			log("  Optimizing netlist for %s.\n", it->first.c_str());
+			std::string name = sha1_if_contain_spaces(it->first);
+			log("  Optimizing netlist for %s.\n", name.c_str());
 
-			log("    Running post-elaboration for %s.\n", it->first.c_str());
+			log("    Running post-elaboration for %s.\n", name.c_str());
 			nl->PostElaborationProcess();
 		}
 
@@ -3861,7 +4370,9 @@ std::string verific_import(Design *design, const std::map<std::string,std::strin
 		verific_import_throw = false;
 		if (throwing) {
 			verific_error_msg.clear();
-			if (!options.keep_state)
+			if (options.keep_state)
+				verific_import_pending = false; // as on success, so hierarchy doesn't import again
+			else
 				verific_cleanup();
 		}
 		throw;
@@ -3946,7 +4457,7 @@ struct VerificPass : public Pass {
 		log("\n");
 		log("Load the specified Liberty files into Verific.\n");
 		log("Default library when -work is not present is one specified in liberty file.\n");
-		log("To use from SystemVerilog or VHDL use -L to specify liberty library.");
+		log("To use from SystemVerilog or VHDL use -L to specify liberty library.\n");
 		log("\n");
 		log("    -lib\n");
 		log("        only create empty blackbox modules\n");
@@ -3983,6 +4494,10 @@ struct VerificPass : public Pass {
 		log("        +systemverilogext+<filepath>\n");
 		log("        +verilog1995ext+<filepath>\n");
 		log("        +verilog2001ext+<filepath>\n");
+#ifdef VERIFIC_VHDL_SUPPORT
+		// SILIMATE: say which files are read as VHDL
+		log("    A file whose extension is .vhd, .vhdl or .vho, in any case, is read as VHDL.\n");
+#endif
 		log("\n");
 		log("    analysis mode:\n");
 		log("        -ams\n");
@@ -3997,6 +4512,32 @@ struct VerificPass : public Pass {
 		log("Analyze the given sources and write the complete set of consumed source files\n");
 		log("(including transitively included headers) as a JSON array to <output.json>.\n");
 		log("Note: -dump-file-closure must appear before the file-mode flag (-f, -F, -sv, etc.).\n");
+		log("\n");
+		log("\n");
+		log("    verific -dump-modules <output.json>\n");
+		log("\n");
+		log("Write each analyzed Verilog/SystemVerilog module's source file, ports, and the\n");
+		log("modules it instantiates in any generate branch to <output.json>, without\n");
+		log("elaborating.\n");
+		log("\n");
+		log("\n");
+		log("    verific [-work <libname>] -dump-ports [-chparam <name> <value>]... <output.json> <module>\n");
+		log("\n");
+		log("Write <module>'s port declarations to <output.json>, without elaborating. Under\n");
+		log("\"ports\", each port's declaration compiles on its own: a named packed type is\n");
+		log("written inline, a type parameter as its default, and every dimension as its\n");
+		log("value. An enum, a class, an unpacked struct or union (or a packed one with an\n");
+		log("unnamed enum member), or an interface keeps its name. Under \"declarations\",\n");
+		log("the packages and interfaces declaring them are listed, each after the packages\n");
+		log("it uses and the interfaces it instantiates, as their source writes them (as\n");
+		log("Verific prints them where a directive or macro is).\n");
+		log("A type declared in the compilation unit lists all of the unit's declarations.\n");
+		log("A port must be a declaration of its own, not an expression or another name.\n");
+		log("\n");
+		log("  -chparam <name> <value>\n");
+		log("    Evaluate the dimensions with parameter <name> set to the constant\n");
+		log("    expression <value>, rather than its default. Not a localparam or a type\n");
+		log("    parameter. Can be given more than once.\n");
 		log("\n");
 		log("\n");
 #endif
@@ -4050,6 +4591,24 @@ struct VerificPass : public Pass {
 		log("\n");
 		log("Elaborate each listed module as a blackbox: keep the RTL port list\n");
 		log("but skip the implementation. Unlike -ignore_module, the module is still parsed\n");
+		log("\n");
+		log("\n");
+		log("    verific -promote_params <min_copies>\n");
+		log("\n");
+		log("At the next import, turn a parameter into an input port of the same name when\n");
+		log("a generate loop sets it from its index and its module would otherwise\n");
+		log("elaborate to at least <min_copies> copies. Each instance connects its override\n");
+		log("to the port, so the module elaborates once. A parameter that sizes or selects\n");
+		log("logic, sets a reset value or feeds a function stays a parameter, and so does\n");
+		log("every parameter of a module whose remaining parameters would still tell more\n");
+		log("than half its copies apart. Copies whose values differ in width or sign share a\n");
+		log("port as wide as the widest, when every value is a non-negative number and the\n");
+		log("module only assigns, connects or compares the parameter whole. A generate if\n");
+		log("that tests the parameter, as in FN == 0, gets the test's outcome as a parameter\n");
+		log("of its own when every instance sets the parameter to a name or literal, so the\n");
+		log("module elaborates once per outcome. A module that no instance elaborates, as\n");
+		log("one only in generate branches no copy takes, keeps its parameters, and passing\n");
+		log("a parameter on to it doesn't keep that one.\n");
 		log("\n");
 		log("\n");
 #endif
@@ -4410,6 +4969,14 @@ struct VerificPass : public Pass {
 			goto check_error;
 		}
 
+		// SILIMATE: the analyzed modules, without elaborating them
+		if (GetSize(args) > argidx && args[argidx] == "-dump-modules") {
+			if (++argidx >= GetSize(args))
+				log_cmd_error("Missing JSON output path for -dump-modules.\n");
+			dump_verific_modules(args[argidx++].c_str());
+			goto check_error;
+		}
+
 		veri_file::RemoveAllLOptions();
 #endif
 		for (int i = argidx; i < GetSize(args); i++)
@@ -4524,6 +5091,13 @@ struct VerificPass : public Pass {
 			goto check_error;
 		}
 
+		if (GetSize(args) > argidx && args[argidx] == "-promote_params") {
+			if (++argidx >= GetSize(args))
+				log_cmd_error("Missing minimum copy count for -promote_params.\n");
+			verific_promote_params_min = atoi(args[argidx++].c_str());
+			goto check_error;
+		}
+
 		if (GetSize(args) > argidx && args[argidx] == "-compile_as_blackbox") {
 			// Callback is invoked at library attach and first elab (VIPER #7337)
 			veri_file::RegisterCompileAsBlackbox(compile_as_blackbox_cb);
@@ -4627,17 +5201,18 @@ struct VerificPass : public Pass {
 #endif
 					continue;
 #ifdef VERIFIC_VHDL_SUPPORT
+				// SILIMATE: only the 2008 and 2019 packages ship, so earlier dialects read the 2008 ones
 				} else if (args[argidx] == "-vhdl87") {
 					vhdl_mode = vhdl_file::VHDL_87;
-					vhdl_file::SetDefaultLibraryPath((proc_share_dirname() + "verific/vhdl_vdbs_1987").c_str());
+					vhdl_file::SetDefaultLibraryPath((proc_share_dirname() + "verific/vhdl_vdbs_2008").c_str());
 					continue;
 				} else if (args[argidx] == "-vhdl93") {
 					vhdl_mode = vhdl_file::VHDL_93;
-					vhdl_file::SetDefaultLibraryPath((proc_share_dirname() + "verific/vhdl_vdbs_1993").c_str());
+					vhdl_file::SetDefaultLibraryPath((proc_share_dirname() + "verific/vhdl_vdbs_2008").c_str());
 					continue;
 				} else if (args[argidx] == "-vhdl2k") {
 					vhdl_mode = vhdl_file::VHDL_2K;
-					vhdl_file::SetDefaultLibraryPath((proc_share_dirname() + "verific/vhdl_vdbs_1993").c_str());
+					vhdl_file::SetDefaultLibraryPath((proc_share_dirname() + "verific/vhdl_vdbs_2008").c_str());
 					continue;
 				} else if (args[argidx] == "-vhdl2019") {
 					vhdl_mode = vhdl_file::VHDL_2019;
@@ -4691,8 +5266,13 @@ struct VerificPass : public Pass {
 			Array *file_names_sv = new Array(POINTER_HASH);
 			FOREACH_ARRAY_ITEM(file_names, i, filename) {
 				std::string filename_str = filename;
-				if ((filename_str.substr(filename_str.find_last_of(".") + 1) == "vhd") ||
-						(filename_str.substr(filename_str.find_last_of(".") + 1) == "vhdl")) {
+				// SILIMATE: match the extension in any case, read .vho (a VHDL netlist) as VHDL,
+				// and don't take a name without a dot as its own extension
+				size_t dot = filename_str.find_last_of('.');
+				std::string ext = dot == std::string::npos ? "" : filename_str.substr(dot + 1);
+				for (auto &c : ext)
+					c = tolower((unsigned char)c);
+				if (ext == "vhd" || ext == "vhdl" || ext == "vho") {
 					if (!vhdl_file::Analyze(filename, work.c_str(), vhdl_mode)) {
 						verific_error_msg.clear();
 						log_cmd_error("Reading VHDL sources failed.\n");
@@ -4811,8 +5391,9 @@ struct VerificPass : public Pass {
 #endif
 
 #ifdef VERIFIC_VHDL_SUPPORT
+		// SILIMATE: only the 2008 and 2019 packages ship, so earlier dialects read the 2008 ones
 		if (GetSize(args) > argidx && args[argidx] == "-vhdl87") {
-			vhdl_file::SetDefaultLibraryPath((proc_share_dirname() + "verific/vhdl_vdbs_1987").c_str());
+			vhdl_file::SetDefaultLibraryPath((proc_share_dirname() + "verific/vhdl_vdbs_2008").c_str());
 			bool flag_lib = false;
 			argidx++;
 			while (argidx < GetSize(args)) {
@@ -4837,7 +5418,7 @@ struct VerificPass : public Pass {
 		}
 
 		if (GetSize(args) > argidx && args[argidx] == "-vhdl93") {
-			vhdl_file::SetDefaultLibraryPath((proc_share_dirname() + "verific/vhdl_vdbs_1993").c_str());
+			vhdl_file::SetDefaultLibraryPath((proc_share_dirname() + "verific/vhdl_vdbs_2008").c_str());
 			bool flag_lib = false;
 			argidx++;
 			while (argidx < GetSize(args)) {
@@ -4862,7 +5443,7 @@ struct VerificPass : public Pass {
 		}
 
 		if (GetSize(args) > argidx && args[argidx] == "-vhdl2k") {
-			vhdl_file::SetDefaultLibraryPath((proc_share_dirname() + "verific/vhdl_vdbs_1993").c_str());
+			vhdl_file::SetDefaultLibraryPath((proc_share_dirname() + "verific/vhdl_vdbs_2008").c_str());
 			bool flag_lib = false;
 			argidx++;
 			while (argidx < GetSize(args)) {
@@ -5033,6 +5614,32 @@ struct VerificPass : public Pass {
 #endif
 			goto check_error;
 		}
+
+#ifdef VERIFIC_SYSTEMVERILOG_SUPPORT
+		// SILIMATE: a module's ports, without elaborating it
+		if (argidx < GetSize(args) && args[argidx] == "-dump-ports")
+		{
+			std::vector<std::pair<std::string, std::string>> params;
+			for (argidx++; argidx+2 < GetSize(args) && args[argidx] == "-chparam"; argidx += 3)
+				params.emplace_back(args[argidx+1], args[argidx+2]);
+			if (argidx+2 != GetSize(args))
+				log_cmd_error("-dump-ports needs an output path and a module, after any -chparam.\n");
+			VeriModule *veri_module = veri_file::GetModule(args[argidx+1].c_str(), 1, work.c_str());
+			if (!veri_module)
+				log_cmd_error("No analyzed Verilog module '%s'.\n", args[argidx+1].c_str());
+			try {
+				VerificParamOverrides values;
+				for (auto &param : params)
+					values.set(veri_module, param.first, param.second);
+				VerificPortWriter().write(veri_module, args[argidx].c_str());
+			} catch (...) {
+				// So the next command doesn't report this one's Verific errors
+				verific_error_msg.clear();
+				throw;
+			}
+			goto check_error;
+		}
+#endif
 
 		if (GetSize(args) > argidx && args[argidx] == "-import")
 		{

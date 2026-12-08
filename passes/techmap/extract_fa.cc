@@ -89,6 +89,9 @@ struct ExtractFaWorker
 			bool bit_cell = cell->type.in(ID($not), ID($and), ID($or), ID($xor)) &&
 					GetSize(cell->getPort(ID::Y)) == 1 && GetSize(cell->getPort(ID::A)) == 1 &&
 					(!cell->hasPort(ID::B) || GetSize(cell->getPort(ID::B)) == 1);
+			// SILIMATE: so is abc -g XOR3/XOR4's reduction, so a full adder's sum may be one
+			bit_cell = bit_cell || (cell->type.in(ID($reduce_xor), ID($reduce_xnor)) &&
+					GetSize(cell->getPort(ID::Y)) == 1 && GetSize(cell->getPort(ID::A)) <= 4);
 			if (bit_cell || cell->type.in( ID($_BUF_), ID($_NOT_), ID($_AND_), ID($_NAND_), ID($_OR_), ID($_NOR_),
 					ID($_XOR_), ID($_XNOR_), ID($_ANDNOT_), ID($_ORNOT_), ID($_MUX_), ID($_NMUX_),
 					ID($_AOI3_), ID($_OAI3_), ID($_AOI4_), ID($_OAI4_)))
@@ -266,13 +269,14 @@ struct ExtractFaWorker
 			pool<SigBit> new_leaves = leaves;
 
 			new_leaves.erase(bit);
-			for (auto port : {ID::A, ID::B, ID::C, ID::D}) {
+			// SILIMATE: follow a mux's select too, or ConstEval walks it past the leaves and can
+			// recompute a leaf it set, from a multi-bit cell that also drives the select
+			for (auto port : {ID::A, ID::B, ID::C, ID::D, ID::S}) {
 				if (!cell->hasPort(port))
 					continue;
-				auto bit = sigmap(SigBit(cell->getPort(port)));
-				if (!bit.wire)
-					continue;
-				new_leaves.insert(bit);
+				for (auto bit : sigmap(cell->getPort(port))) // SILIMATE: a reduction's port has several bits
+					if (bit.wire)
+						new_leaves.insert(bit);
 			}
 
 			if (GetSize(new_leaves) > maxbreadth)
@@ -332,10 +336,10 @@ struct ExtractFaWorker
 				if (it.first != xor3_func && it.first != xnor3_func)
 					continue;
 
-				log("      %08d ->", bindec(it.first));
+				std::string message = stringf("      %08d ->", bindec(it.first));
 				for (auto bit : it.second)
-					log(" %s", log_signal(bit));
-				log("\n");
+					message += stringf(" %s", log_signal(bit));
+				log("%s\n", message);
 			}
 
 			dict<int, tuple<SigBit, SigBit, Cell*>> facache;
@@ -358,18 +362,18 @@ struct ExtractFaWorker
 				if (!f3i.inv_a && !f3i.inv_b && !f3i.inv_c && !f3i.inv_y) {
 					log("    Majority without inversions:\n");
 				} else {
-					log("    Majority with inverted");
-					if (f3i.inv_a) log(" A");
-					if (f3i.inv_b) log(" B");
-					if (f3i.inv_c) log(" C");
-					if (f3i.inv_y) log(" Y");
-					log(":\n");
+					std::string message = "    Majority with inverted";
+					if (f3i.inv_a) message += " A";
+					if (f3i.inv_b) message += " B";
+					if (f3i.inv_c) message += " C";
+					if (f3i.inv_y) message += " Y";
+					log("%s:\n", message);
 				}
 
-				log("      %08d ->", bindec(func));
+				std::string message = stringf("      %08d ->", bindec(func));
 				for (auto bit : func3.at(key).at(func))
-					log(" %s", log_signal(bit));
-				log("\n");
+					message += stringf(" %s", log_signal(bit));
+				log("%s\n", message);
 
 				int fakey = 0;
 				if (f3i.inv_a) fakey |= 1;
@@ -455,10 +459,10 @@ struct ExtractFaWorker
 				if (it.first != xor2_func && it.first != xnor2_func)
 					continue;
 
-				log("    %04d ->", bindec(it.first));
+				std::string message = stringf("    %04d ->", bindec(it.first));
 				for (auto bit : it.second)
-					log(" %s", log_signal(bit));
-				log("\n");
+					message += stringf(" %s", log_signal(bit));
+				log("%s\n", message);
 			}
 
 			dict<int, tuple<SigBit, SigBit, Cell*>> facache;
@@ -474,17 +478,17 @@ struct ExtractFaWorker
 				if (!f2i.inv_a && !f2i.inv_b && !f2i.inv_y) {
 					log("    AND without inversions:\n");
 				} else {
-					log("    AND with inverted");
-					if (f2i.inv_a) log(" A");
-					if (f2i.inv_b) log(" B");
-					if (f2i.inv_y) log(" Y");
-					log(":\n");
+					std::string message = "    AND with inverted";
+					if (f2i.inv_a) message += " A";
+					if (f2i.inv_b) message += " B";
+					if (f2i.inv_y) message += " Y";
+					log("%s:\n", message);
 				}
 
-				log("      %04d ->", bindec(func));
+				std::string message = stringf("      %04d ->", bindec(func));
 				for (auto bit : func2.at(key).at(func))
-					log(" %s", log_signal(bit));
-				log("\n");
+					message += stringf(" %s", log_signal(bit));
+				log("%s\n", message);
 
 				int fakey = 0;
 				if (f2i.inv_a) fakey |= 1;
