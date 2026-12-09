@@ -32,6 +32,8 @@ struct SimpleContext
 
 	// Cell to port bit index
 	typedef std::pair<RTLIL::Cell*, int> cell_int_t;
+	// Cell port bit
+	typedef std::tuple<RTLIL::Cell*, RTLIL::IdString, int> cell_port_int_t;
 
 	dict<SigBit, int> bitusers;       // Signal sink count
 	dict<SigBit, cell_int_t> bit2mux; // Signal bit to driving MUX
@@ -41,7 +43,7 @@ struct SimpleContext
 	SimpleContext(OptDffWorker &worker) : worker(worker)
 	{
 		// Gathering two kinds of information here for every sigmapped SigBit:
-		// - bitusers: how many users it has (muxes will only be merged into FFs if the FF is the only user)
+		// - bitusers: how many users it has (muxes will only be merged into FFs if all users are in the FF's mux tree)
 		// - bit2mux: the mux cell and bit index that drives it, if any
 
 		for (auto wire : worker.module->wires())
@@ -115,9 +117,42 @@ struct SimpleContext
 		mux->setPort(port, s);
 	}
 
-	patterns_t find_muxtree_feedback_patterns(RTLIL::SigBit d, RTLIL::SigBit q, pattern_t path)
+	pool<RTLIL::SigBit> find_muxtree_bits(RTLIL::SigBit d)
 	{
-		// Find feedback paths D->Q through mux tree, replacing found paths with Sx
+		// SILIMATE: Find the bits of D's mux tree that drive nothing outside it: D, then each mux bit
+		// whose users are all inputs of bits already found
+		const int max_paths = 2; // the enable gets a pattern per path to a bit, which unshares reconverging logic
+		dict<RTLIL::SigBit, int> users, paths;
+		std::vector<RTLIL::SigBit> queue;
+
+		if (bit2mux.count(d) && bitusers[d] == 1) {
+			paths[d] = 1;
+			queue.push_back(d);
+		}
+
+		for (int k = 0; k < GetSize(queue); k++) {
+			cell_int_t mbit = bit2mux.at(queue[k]);
+			RTLIL::Cell *mux = mbit.first;
+			int width = GetSize(mux->getPort(ID::A)), index = mbit.second;
+			int s_width = GetSize(mux->getPort(ID::S));
+			int n = paths.at(queue[k]);
+
+			for (int i = 0; i <= s_width; i++) {
+				RTLIL::SigBit leg = i < s_width ? port_bit(mux, ID::B, i*width + index) : port_bit(mux, ID::A, index);
+				if (bit2mux.count(leg) == 0)
+					continue;
+				paths[leg] += n;
+				if (++users[leg] == bitusers[leg] && paths[leg] <= max_paths)
+					queue.push_back(leg);
+			}
+		}
+
+		return pool<RTLIL::SigBit>(queue.begin(), queue.end());
+	}
+
+	patterns_t find_muxtree_feedback_patterns(RTLIL::SigBit d, RTLIL::SigBit q, pattern_t path, const pool<RTLIL::SigBit> &tree, pool<cell_port_int_t> &feedback, bool &shared)
+	{
+		// Find feedback paths D->Q through mux tree, collecting the mux inputs to replace with Sx
 		patterns_t ret;
 
 		if (d == q) {
@@ -125,8 +160,13 @@ struct SimpleContext
 			return ret; // Feedback found
 		}
 
-		if (bit2mux.count(d) == 0 || bitusers[d] > 1)
-			return ret; // D not driven by MUX / MUX drives multiple loads
+		if (bit2mux.count(d) == 0)
+			return ret; // D not driven by MUX
+
+		if (bitusers[d] > 1 && tree.count(d) == 0) {
+			shared = true;
+			return ret; // MUX drives loads outside the tree
+		}
 
 		cell_int_t mbit = bit2mux.at(d);
 		RTLIL::Cell *mux = mbit.first;
@@ -137,9 +177,9 @@ struct SimpleContext
 		for (int i = 0; i < s_width; i++) {
 			RTLIL::SigBit s_bit = port_bit(mux, ID::S, i);
 			if (path.count(s_bit) && path.at(s_bit)) {
-				ret = find_muxtree_feedback_patterns(port_bit(mux, ID::B, i*width + index), q, path);
+				ret = find_muxtree_feedback_patterns(port_bit(mux, ID::B, i*width + index), q, path, tree, feedback, shared);
 				if (port_bit(mux, ID::B, i*width + index) == q)
-					break_feedback(mux, ID::B, i*width + index);
+					feedback.insert(cell_port_int_t(mux, ID::B, i*width + index));
 
 				return ret;
 			}
@@ -157,19 +197,19 @@ struct SimpleContext
 			path_this[s_bit] = true;  // Assume S=1 for 'this' path
 
 			// Selected when S=1
-			for (auto &pat : find_muxtree_feedback_patterns(port_bit(mux, ID::B, i*width + index), q, path_this))
+			for (auto &pat : find_muxtree_feedback_patterns(port_bit(mux, ID::B, i*width + index), q, path_this, tree, feedback, shared))
 				ret.insert(pat);
 
 			if (port_bit(mux, ID::B, i*width + index) == q)
-				break_feedback(mux, ID::B, i*width + index);
+				feedback.insert(cell_port_int_t(mux, ID::B, i*width + index));
 		}
 
 		// Selected when S=0
-		for (auto &pat : find_muxtree_feedback_patterns(port_bit(mux, ID::A, index), q, path_else))
+		for (auto &pat : find_muxtree_feedback_patterns(port_bit(mux, ID::A, index), q, path_else, tree, feedback, shared))
 			ret.insert(pat);
 
 		if (port_bit(mux, ID::A, index) == q)
-			break_feedback(mux, ID::A, index);
+			feedback.insert(cell_port_int_t(mux, ID::A, index));
 
 		return ret;
 	}
@@ -634,8 +674,21 @@ struct SimpleContext
 			}
 
 			patterns_t patterns;
-			if (!worker.opt.simple_dffe)
-				patterns = find_muxtree_feedback_patterns(ff.sig_d[i], ff.sig_q[i], pattern_t());
+			if (!worker.opt.simple_dffe) {
+				// SILIMATE: A reconverging tree reaches a mux input more than once, so break feedback only after the walk
+				pool<RTLIL::SigBit> tree;
+				pool<cell_port_int_t> feedback;
+				bool shared = false;
+				patterns = find_muxtree_feedback_patterns(ff.sig_d[i], ff.sig_q[i], pattern_t(), tree, feedback, shared);
+				if (shared) {
+					// SILIMATE: Walk again through the bits with several users that only feed this tree
+					tree = find_muxtree_bits(ff.sig_d[i]);
+					feedback.clear();
+					patterns = find_muxtree_feedback_patterns(ff.sig_d[i], ff.sig_q[i], pattern_t(), tree, feedback, shared);
+				}
+				for (auto &it : feedback)
+					break_feedback(std::get<0>(it), std::get<1>(it), std::get<2>(it));
+			}
 
 			if (!patterns.empty() || !enables.empty()) {
 				if (ff.has_ce)

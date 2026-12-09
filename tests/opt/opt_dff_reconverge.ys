@@ -1,0 +1,82 @@
+### Feedback through a reconverging mux tree: each write port's result feeds both legs of the
+### next port's enable mux, so the hold value reaches D through bits with two users.
+
+read_verilog <<EOT
+module top(input clk, input [1:0] en, input [3:0] hit, input [3:0] d, output reg [3:0] q);
+	reg [3:0] nxt;
+	reg [1:0] we;
+	integer p, s;
+	always @* begin
+		nxt = q;
+		we = 0;
+		for (p = 0; p < 2; p = p + 1)
+			if (en[p])
+				for (s = 0; s < 2; s = s + 1)
+					if (hit[2*p + s]) begin
+						nxt[2*s +: 2] = d[2*p +: 2];
+						we[s] = 1;
+					end
+	end
+	always @(posedge clk)
+		for (s = 0; s < 2; s = s + 1)
+			if (we[s]) q[2*s +: 2] <= nxt[2*s +: 2];
+endmodule
+EOT
+proc
+opt_clean
+design -save gold
+
+opt_dff
+opt_expr -mux_undef
+opt_clean
+select -assert-count 2 t:$dffe
+select -assert-none w:q %co t:$mux %i
+
+design -stash gate
+design -import gold -as gold
+design -import gate -as gate
+miter -equiv -flatten -make_assert -make_outputs gold gate miter
+sat -tempinduct -verify -prove-asserts -set-init-zero miter
+
+### The same tree with the first port's result also driving an output: it must keep its feedback.
+
+design -reset
+read_verilog <<EOT
+module top2(input clk, input [1:0] en, input [3:0] hit, input [3:0] d, output reg [3:0] q, output reg [3:0] mid);
+	reg [3:0] nxt;
+	reg [1:0] we;
+	integer p, s;
+	always @* begin
+		nxt = q;
+		we = 0;
+		for (p = 0; p < 2; p = p + 1) begin
+			if (en[p])
+				for (s = 0; s < 2; s = s + 1)
+					if (hit[2*p + s]) begin
+						nxt[2*s +: 2] = d[2*p +: 2];
+						we[s] = 1;
+					end
+			if (p == 0)
+				mid = nxt;
+		end
+	end
+	always @(posedge clk)
+		for (s = 0; s < 2; s = s + 1)
+			if (we[s]) q[2*s +: 2] <= nxt[2*s +: 2];
+endmodule
+EOT
+proc
+opt_clean
+design -save gold
+
+opt_dff
+opt_expr -mux_undef
+opt_clean
+select -assert-count 2 t:$dffe
+select -assert-any w:q %co t:$mux %i
+
+design -stash gate
+design -import gold -as gold
+design -import gate -as gate
+miter -equiv -flatten -make_assert -make_outputs gold gate miter
+sat -tempinduct -verify -prove-asserts -set-init-zero miter
