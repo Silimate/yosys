@@ -80,3 +80,43 @@ design -import gold -as gold
 design -import gate -as gate
 miter -equiv -flatten -make_assert -make_outputs gold gate miter
 sat -tempinduct -verify -prove-asserts -set-init-zero miter
+
+### Three write ports reach the first port's result by four paths, over the limit: it keeps its feedback.
+
+design -reset
+read_verilog <<EOT
+module top3(input clk, input [2:0] en, input [5:0] hit, input [5:0] d, output reg [3:0] q);
+	reg [3:0] nxt;
+	reg [1:0] we;
+	integer p, s;
+	always @* begin
+		nxt = q;
+		we = 0;
+		for (p = 0; p < 3; p = p + 1)
+			if (en[p])
+				for (s = 0; s < 2; s = s + 1)
+					if (hit[2*p + s]) begin
+						nxt[2*s +: 2] = d[2*p +: 2];
+						we[s] = 1;
+					end
+	end
+	always @(posedge clk)
+		for (s = 0; s < 2; s = s + 1)
+			if (we[s]) q[2*s +: 2] <= nxt[2*s +: 2];
+endmodule
+EOT
+proc
+opt_clean
+design -save gold
+
+opt_dff
+opt_expr -mux_undef
+opt_clean
+select -assert-count 2 t:$dffe
+select -assert-any w:q %co t:$mux %i
+
+design -stash gate
+design -import gold -as gold
+design -import gate -as gate
+miter -equiv -flatten -make_assert -make_outputs gold gate miter
+sat -tempinduct -verify -prove-asserts -set-init-zero miter
