@@ -55,6 +55,7 @@ struct ExtractFaWorker
 	SigMap &sigmap;
 
 	dict<SigBit, Cell*> driver;
+	dict<SigBit, int> word_bit; // SILIMATE: each output bit of a word bitwise cell, by its index in the cell
 	pool<SigBit> handled_bits;
 
 	const int xor2_func = 0x6, xnor2_func = 0x9;
@@ -85,13 +86,22 @@ struct ExtractFaWorker
 	{
 		for (auto cell : module->selected_cells())
 		{
-			// SILIMATE: a one-bit word cell, as abc -word returns, is a gate like any other
-			bool bit_cell = cell->type.in(ID($not), ID($and), ID($or), ID($xor)) &&
-					GetSize(cell->getPort(ID::Y)) == 1 && GetSize(cell->getPort(ID::A)) == 1 &&
-					(!cell->hasPort(ID::B) || GetSize(cell->getPort(ID::B)) == 1);
+			// SILIMATE: each bit of a word bitwise cell is a gate like any other, bit i reading bit i of its
+			// inputs, so adders written on words are found before they are split into gates
+			if (cell->type.in(ID($not), ID($and), ID($or), ID($xor))) {
+				SigSpec y = sigmap(cell->getPort(ID::Y));
+				if (GetSize(cell->getPort(ID::A)) != GetSize(y) || (cell->hasPort(ID::B) && GetSize(cell->getPort(ID::B)) != GetSize(y)))
+					continue;
+				for (int i = 0; i < GetSize(y); i++) {
+					log_assert(driver.count(y[i]) == 0);
+					driver[y[i]] = cell;
+					word_bit[y[i]] = i;
+				}
+				continue;
+			}
 			// SILIMATE: so is abc -g XOR3/XOR4's reduction, so a full adder's sum may be one
-			bit_cell = bit_cell || (cell->type.in(ID($reduce_xor), ID($reduce_xnor)) &&
-					GetSize(cell->getPort(ID::Y)) == 1 && GetSize(cell->getPort(ID::A)) <= 4);
+			bool bit_cell = cell->type.in(ID($reduce_xor), ID($reduce_xnor)) &&
+					GetSize(cell->getPort(ID::Y)) == 1 && GetSize(cell->getPort(ID::A)) <= 4;
 			if (bit_cell || cell->type.in( ID($_BUF_), ID($_NOT_), ID($_AND_), ID($_NAND_), ID($_OR_), ID($_NOR_),
 					ID($_XOR_), ID($_XNOR_), ID($_ANDNOT_), ID($_ORNOT_), ID($_MUX_), ID($_NMUX_),
 					ID($_AOI3_), ID($_OAI3_), ID($_AOI4_), ID($_OAI4_)))
@@ -160,6 +170,41 @@ struct ExtractFaWorker
 		}
 	}
 
+	// SILIMATE: evaluate the cone one bit at a time, as ConstEval would need every bit of a word cell's ports
+	bool eval_bit(SigBit bit, dict<SigBit, State> &val, State &out)
+	{
+		if (!bit.wire) {
+			out = bit.data;
+			return true;
+		}
+		if (val.count(bit)) {
+			out = val.at(bit);
+			return out != State::Sm; // Sm marks a bit being evaluated, so a loop fails
+		}
+		if (driver.count(bit) == 0)
+			return false;
+		Cell *cell = driver.at(bit);
+		val[bit] = State::Sm;
+		std::vector<Const> args;
+		for (auto port : {ID::A, ID::B, ID::C, ID::S, ID::D}) {
+			if (!cell->hasPort(port))
+				continue;
+			SigSpec sig = sigmap(cell->getPort(port));
+			if (word_bit.count(bit))
+				sig = sig[word_bit.at(bit)];
+			std::vector<State> bits;
+			for (auto b : sig) {
+				bits.push_back(State::Sx);
+				if (!eval_bit(b, val, bits.back()))
+					return false;
+			}
+			args.push_back(Const(bits));
+		}
+		args.resize(4);
+		out = val[bit] = CellTypes::eval(cell, args[0], args[1], args[2], args[3])[0];
+		return true;
+	}
+
 	void check_partition(SigBit root, pool<SigBit> &leaves)
 	{
 		if (config.enable_ha && GetSize(leaves) == 2)
@@ -175,21 +220,14 @@ struct ExtractFaWorker
 				bool a_value = (i & 1) != 0;
 				bool b_value = (i & 2) != 0;
 
-				ce.push();
-				ce.set(A, a_value ? State::S1 : State::S0);
-				ce.set(B, b_value ? State::S1 : State::S0);
+				dict<SigBit, State> val = {{A, a_value ? State::S1 : State::S0}, {B, b_value ? State::S1 : State::S0}};
+				State sig;
 
-				SigSpec sig = root;
-
-				if (!ce.eval(sig)) {
-					ce.pop();
+				if (!eval_bit(root, val, sig))
 					return;
-				}
 
 				if (sig == State::S1)
 					func |= 1 << i;
-
-				ce.pop();
 			}
 
 			// log("%04d %s %s -> %s\n", bindec(func), log_signal(A), log_signal(B), log_signal(root));
@@ -216,22 +254,15 @@ struct ExtractFaWorker
 				bool b_value = (i & 2) != 0;
 				bool c_value = (i & 4) != 0;
 
-				ce.push();
-				ce.set(A, a_value ? State::S1 : State::S0);
-				ce.set(B, b_value ? State::S1 : State::S0);
-				ce.set(C, c_value ? State::S1 : State::S0);
+				dict<SigBit, State> val = {{A, a_value ? State::S1 : State::S0}, {B, b_value ? State::S1 : State::S0},
+						{C, c_value ? State::S1 : State::S0}};
+				State sig;
 
-				SigSpec sig = root;
-
-				if (!ce.eval(sig)) {
-					ce.pop();
+				if (!eval_bit(root, val, sig))
 					return;
-				}
 
 				if (sig == State::S1)
 					func |= 1 << i;
-
-				ce.pop();
 			}
 
 			// log("%08d %s %s %s -> %s\n", bindec(func), log_signal(A), log_signal(B), log_signal(C), log_signal(root));
@@ -274,7 +305,10 @@ struct ExtractFaWorker
 			for (auto port : {ID::A, ID::B, ID::C, ID::D, ID::S}) {
 				if (!cell->hasPort(port))
 					continue;
-				for (auto bit : sigmap(cell->getPort(port))) // SILIMATE: a reduction's port has several bits
+				SigSpec sig = sigmap(cell->getPort(port));
+				if (word_bit.count(bit)) // SILIMATE: a word bitwise cell's bit reads only that bit of its inputs
+					sig = sig[word_bit.at(bit)];
+				for (auto bit : sig) // SILIMATE: a reduction's port has several bits
 					if (bit.wire)
 						new_leaves.insert(bit);
 			}
@@ -289,8 +323,11 @@ struct ExtractFaWorker
 	void assign_new_driver(SigBit bit, SigBit new_driver)
 	{
 		Cell *cell = driver.at(bit);
-		if (sigmap(cell->getPort(ID::Y)) == SigSpec(bit)) {
-			cell->setPort(ID::Y, module->addWire(NEW_ID2_SUFFIX("y"))); // SILIMATE: Improve the naming
+		SigSpec y = cell->getPort(ID::Y);
+		int i = word_bit.count(bit) ? word_bit.at(bit) : 0; // SILIMATE: of a word bitwise cell, only this bit
+		if (sigmap(y[i]) == bit) {
+			y.replace(i, module->addWire(NEW_ID2_SUFFIX("y"))); // SILIMATE: Improve the naming
+			cell->setPort(ID::Y, y);
 			module->connect(bit, new_driver);
 		}
 	}
