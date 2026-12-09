@@ -37,6 +37,7 @@ struct SimpleContext
 
 	dict<SigBit, int> bitusers;       // Signal sink count
 	dict<SigBit, cell_int_t> bit2mux; // Signal bit to driving MUX
+	pool<SigBit> walked;              // SILIMATE: D bits already walked through their shared bits (no feedback is left there)
 
 	std::vector<Cell *> dff_cells;
 
@@ -110,11 +111,18 @@ struct SimpleContext
 		return worker.sigmap(cell->getPort(port)[offset]);
 	}
 
-	void break_feedback(RTLIL::Cell *mux, RTLIL::IdString port, int offset)
+	void break_feedback(const pool<cell_port_int_t> &feedback)
 	{
-		RTLIL::SigSpec s = mux->getPort(port);
-		s[offset] = RTLIL::Sx;
-		mux->setPort(port, s);
+		// SILIMATE: Replace the mux inputs with Sx, rewriting each port once
+		dict<std::pair<RTLIL::Cell*, RTLIL::IdString>, RTLIL::SigSpec> ports;
+		for (auto &it : feedback) {
+			auto port = std::make_pair(std::get<0>(it), std::get<1>(it));
+			if (!ports.count(port))
+				ports[port] = port.first->getPort(port.second);
+			ports[port][std::get<2>(it)] = RTLIL::Sx;
+		}
+		for (auto &it : ports)
+			it.first.first->setPort(it.first.second, it.second);
 	}
 
 	pool<RTLIL::SigBit> find_muxtree_bits(RTLIL::SigBit d)
@@ -648,6 +656,8 @@ struct SimpleContext
 	bool try_merge_ce(FfData &ff, Cell *cell, bool &changed)
 	{
 		std::map<std::pair<patterns_t, ctrls_t>, std::vector<int>> groups;
+		std::map<patterns_t, patterns_t> simplified; // SILIMATE: bits of one word share their patterns, so simplify each set once
+		pool<cell_port_int_t> feedback;
 		std::vector<int> remaining_indices;
 
 		for (int i = 0; i < ff.width; i++) {
@@ -675,30 +685,32 @@ struct SimpleContext
 
 			patterns_t patterns;
 			if (!worker.opt.simple_dffe) {
-				// SILIMATE: A reconverging tree reaches a mux input more than once, so break feedback only after the walk
 				pool<RTLIL::SigBit> tree;
-				pool<cell_port_int_t> feedback;
 				bool shared = false;
 				patterns = find_muxtree_feedback_patterns(ff.sig_d[i], ff.sig_q[i], pattern_t(), tree, feedback, shared);
-				if (shared) {
+				if (shared && !walked.count(ff.sig_d[i])) {
 					// SILIMATE: Walk again through the bits with several users that only feed this tree
 					tree = find_muxtree_bits(ff.sig_d[i]);
-					feedback.clear();
 					patterns = find_muxtree_feedback_patterns(ff.sig_d[i], ff.sig_q[i], pattern_t(), tree, feedback, shared);
+					walked.insert(ff.sig_d[i]);
 				}
-				for (auto &it : feedback)
-					break_feedback(std::get<0>(it), std::get<1>(it), std::get<2>(it));
 			}
 
 			if (!patterns.empty() || !enables.empty()) {
 				if (ff.has_ce)
 					enables.insert(ctrl_t(ff.sig_ce, ff.pol_ce));
-				simplify_patterns(patterns);
-				groups[std::make_pair(patterns, enables)].push_back(i);
+				if (!simplified.count(patterns)) {
+					simplified[patterns] = patterns;
+					simplify_patterns(simplified[patterns]);
+				}
+				groups[std::make_pair(simplified[patterns], enables)].push_back(i);
 			} else {
 				remaining_indices.push_back(i);
 			}
 		}
+
+		// SILIMATE: A reconverging tree reaches a mux input more than once, so break feedback only after all walks
+		break_feedback(feedback);
 
 		for (auto &it : groups) {
 			FfData new_ff = ff.slice(it.second);
