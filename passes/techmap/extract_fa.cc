@@ -31,6 +31,7 @@ struct ExtractFaConfig
 	bool verbose = false;
 	int maxdepth = 20;
 	int maxbreadth = 6;
+	bool arith_fanout = false; // SILIMATE
 };
 
 // http://svn.clairexen.net/handicraft/2016/bindec/bindec.c
@@ -332,6 +333,89 @@ struct ExtractFaWorker
 		}
 	}
 
+	// SILIMATE: the bits whose fanout, through adders and AND/OR/XOR/NOT gates up to registers and module outputs,
+	// reaches any other logic, such as a mux, compare or reduction
+	pool<SigBit> mixed_bits()
+	{
+		auto arith = [](Cell *cell) {
+			return cell->type.in(ID($add), ID($sub), ID($neg), ID($alu), ID($lcu), ID($fa), ID($macc), ID($macc_v2),
+					ID($pos), ID($not), ID($and), ID($or), ID($xor), ID($xnor), ID($_BUF_), ID($_NOT_), ID($_AND_),
+					ID($_NAND_), ID($_OR_), ID($_NOR_), ID($_XOR_), ID($_XNOR_), ID($_ANDNOT_), ID($_ORNOT_));
+		};
+		dict<SigBit, Cell*> arith_driver;
+		std::vector<SigBit> queue;
+		for (auto cell : module->cells()) {
+			bool through = arith(cell);
+			bool other = !through && cell->type.begins_with("$") && !cell->is_builtin_ff() && !cell->is_mem_cell();
+			for (auto &conn : cell->connections())
+				for (auto bit : sigmap(conn.second))
+					if (through && cell->output(conn.first))
+						arith_driver[bit] = cell;
+					else if (other && cell->input(conn.first))
+						queue.push_back(bit);
+		}
+		pool<SigBit> mixed;
+		pool<Cell*> done;
+		while (!queue.empty()) {
+			SigBit bit = queue.back();
+			queue.pop_back();
+			if (!mixed.insert(bit).second || !arith_driver.count(bit))
+				continue;
+			Cell *cell = arith_driver.at(bit);
+			// a word bitwise cell's bit reads only that bit of its inputs; any other cell is followed once, all inputs
+			if (!word_bit.count(bit) && !done.insert(cell).second)
+				continue;
+			for (auto &conn : cell->connections()) {
+				if (!cell->input(conn.first))
+					continue;
+				SigSpec sig = conn.second;
+				if (word_bit.count(bit))
+					sig = sig[word_bit.at(bit)];
+				for (auto b : sigmap(sig))
+					queue.push_back(b);
+			}
+		}
+		return mixed;
+	}
+
+	// SILIMATE: with -arith-fanout, the full adders in groups feeding other logic, a group being the adders joined where
+	// one's sum or carry is another's input. These are left as logic, which the logic optimizer merges with the logic
+	// around them where adder cells would not let it
+	pool<tuple<SigBit, SigBit, SigBit>> mixed_groups()
+	{
+		pool<tuple<SigBit, SigBit, SigBit>> mixed;
+		if (!config.arith_fanout)
+			return mixed;
+		std::vector<tuple<SigBit, SigBit, SigBit>> keys;
+		dict<SigBit, int> root_key;
+		for (auto &key : xorxnor3) {
+			bool adder = false;
+			for (auto &it : func3.at(key))
+				adder |= func3_maj_info.count(it.first) > 0;
+			if (!adder)
+				continue;
+			for (auto &it : func3.at(key))
+				for (auto bit : it.second)
+					root_key[bit] = GetSize(keys);
+			keys.push_back(key);
+		}
+		mfp<int> groups;
+		for (int i = 0; i < GetSize(keys); i++)
+			for (auto bit : {get<0>(keys[i]), get<1>(keys[i]), get<2>(keys[i])})
+				if (root_key.count(bit))
+					groups.merge(i, root_key.at(bit));
+		pool<SigBit> bits = mixed_bits();
+		pool<int> roots;
+		for (auto &it : root_key)
+			if (bits.count(it.first))
+				roots.insert(groups.find(it.second));
+		for (int i = 0; i < GetSize(keys); i++)
+			if (roots.count(groups.find(i)))
+				mixed.insert(keys[i]);
+		log("  %d of %d full adders feed other logic and are left as they are.\n", GetSize(mixed), GetSize(keys));
+		return mixed;
+	}
+
 	void run()
 	{
 		log("Extracting full/half adders from %s:\n", module);
@@ -360,8 +444,12 @@ struct ExtractFaWorker
 				log("    extracted %d three-input functions\n", count_func3);
 		}
 
+		pool<tuple<SigBit, SigBit, SigBit>> mixed = mixed_groups(); // SILIMATE
 		for (auto &key : xorxnor3)
 		{
+			if (mixed.count(key)) // SILIMATE
+				continue;
+
 			SigBit A = get<0>(key);
 			SigBit B = get<1>(key);
 			SigBit C = get<2>(key);
@@ -617,6 +705,10 @@ struct ExtractFaPass : public Pass {
 		log("    -b <int>\n");
 		log("        Set maximum breadth for extracted logic cones (default=6)\n");
 		log("\n");
+		log("    -arith-fanout\n"); // SILIMATE
+		log("        Only extract groups of full adders whose fanout, up to registers and module\n");
+		log("        outputs, is only adders and AND/OR/XOR/NOT gates\n");
+		log("\n");
 		log("    -v\n");
 		log("        Verbose output\n");
 		log("\n");
@@ -649,6 +741,10 @@ struct ExtractFaPass : public Pass {
 			}
 			if (args[argidx] == "-b" && argidx+2 < args.size()) {
 				config.maxbreadth = atoi(args[++argidx].c_str());
+				continue;
+			}
+			if (args[argidx] == "-arith-fanout") { // SILIMATE
+				config.arith_fanout = true;
 				continue;
 			}
 			break;

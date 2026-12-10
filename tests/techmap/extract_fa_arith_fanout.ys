@@ -1,0 +1,53 @@
+# Two rows of full adders on words, the second reading the first's sum and carry
+read_verilog <<EOT
+module tree(input [3:0] a, b, c, d, output [3:0] s, cy);
+	wire [3:0] x = a ^ b ^ c;
+	wire [3:0] y = (a & b) | (a & c) | (b & c);
+	wire [3:0] z = {y[2:0], 1'b0};
+	assign s = x ^ z ^ d;
+	assign cy = (x & z) | (x & d) | (z & d);
+endmodule
+EOT
+proc
+equiv_opt -assert extract_fa -fa -arith-fanout
+design -load postopt
+select -assert-count 7 t:$fa
+design -reset
+
+# The same rows feeding a mux are left as logic
+read_verilog <<EOT
+module tree_mux(input [3:0] a, b, c, d, input sel, output [3:0] y);
+	wire [3:0] x = a ^ b ^ c;
+	wire [3:0] w = (a & b) | (a & c) | (b & c);
+	wire [3:0] z = {w[2:0], 1'b0};
+	wire [3:0] s = x ^ z ^ d;
+	wire [3:0] cy = (x & z) | (x & d) | (z & d);
+	assign y = sel ? s : cy;
+endmodule
+EOT
+proc
+design -save mux
+extract_fa -fa -arith-fanout
+select -assert-none t:$fa
+design -load mux
+extract_fa -fa
+select -assert-count 7 t:$fa
+design -reset
+
+# A register ends the fanout: the rows feed a mux only through it
+read_verilog <<EOT
+module tree_reg(input clk, input [3:0] a, b, c, d, input sel, output [3:0] y);
+	wire [3:0] x = a ^ b ^ c;
+	wire [3:0] w = (a & b) | (a & c) | (b & c);
+	wire [3:0] z = {w[2:0], 1'b0};
+	reg [3:0] s, cy;
+	always @(posedge clk) begin
+		s <= x ^ z ^ d;
+		cy <= (x & z) | (x & d) | (z & d);
+	end
+	assign y = sel ? s : cy;
+endmodule
+EOT
+proc
+extract_fa -fa -arith-fanout
+select -assert-count 7 t:$fa
