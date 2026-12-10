@@ -1,0 +1,274 @@
+# wreduce leaves each signed add in a chain one bit over its wider operand, so the
+# next add reads it as a signed port narrower than its own result
+read_verilog <<EOT
+module signed_sum6(input signed [7:0] a, b, c, d, e, f, output signed [11:0] y);
+	assign y = a + b + c + d + e + f;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_clean
+select -assert-count 5 t:$add
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -load postopt
+select -assert-min 1 t:$fa
+select -assert-count 1 t:$add t:$sub %u
+design -reset
+
+# Same shape without the flag: only the last add, as wide as the result, chains
+read_verilog <<EOT
+module signed_sum6_off(input signed [7:0] a, b, c, d, e, f, output signed [11:0] y);
+	assign y = a + b + c + d + e + f;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links
+design -load postopt
+select -assert-count 4 t:$add
+design -reset
+
+# Differences, including a subtracted link
+read_verilog <<EOT
+module signed_diffs(input signed [7:0] a, b, c, d, input signed [15:0] e, output signed [15:0] y);
+	assign y = e - ((a - b) - (c + d));
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -load postopt
+select -assert-min 1 t:$fa
+select -assert-count 1 t:$add t:$sub %u
+design -reset
+
+# A shift-add constant product: the link tops a signed port above constant zeros
+read_verilog <<EOT
+module signed_shift_add(input signed [9:0] x, input signed [19:0] c, output signed [19:0] y);
+	wire signed [11:0] t = x + (x <<< 1);
+	wire signed [15:0] u = (t <<< 4) - x;
+	assign y = (u <<< 2) + c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -load postopt
+select -assert-min 1 t:$fa
+select -assert-count 1 t:$add t:$sub %u
+design -reset
+
+# A link topping a signed port above leaf bits, which then read unsigned
+read_verilog <<EOT
+module signed_top_leaf(input signed [7:0] a, b, input [3:0] lo, input signed [19:0] c, output signed [19:0] y);
+	wire signed [8:0] t = a + b;
+	assign y = $signed({t, lo}) + c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -load postopt
+select -assert-min 1 t:$fa
+select -assert-count 1 t:$add t:$sub %u
+design -reset
+
+# A signed sum sign-extended into an unsigned consumer by copies of its MSB
+read_verilog <<EOT
+module signed_sext_unsigned(input signed [7:0] a, b, c, input [19:0] d, output [19:0] y);
+	wire signed [9:0] t = a + b + c;
+	assign y = {{10{t[9]}}, t} + d;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -load postopt
+select -assert-min 1 t:$fa
+select -assert-count 1 t:$add t:$sub %u
+design -reset
+
+# Copies of the link's MSB above it inside a signed port
+read_verilog <<EOT
+module signed_copies(input signed [7:0] a, b, input signed [11:0] c, output signed [19:0] y);
+	wire signed [8:0] t = a + b;
+	assign y = $signed({{3{t[8]}}, t}) + c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -load postopt
+select -assert-min 1 t:$fa
+select -assert-count 1 t:$add t:$sub %u
+design -reset
+
+# opt_expr strips the low bits a signed shift leaves zero; rejoining them chains the add below
+read_verilog <<EOT
+module signed_rejoin(input signed [7:0] a, b, input signed [9:0] c, output signed [15:0] y);
+	wire signed [8:0] t = a + b;
+	assign y = t + (c <<< 3) + b;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_expr -fine
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -load postopt
+select -assert-min 1 t:$fa
+select -assert-count 1 t:$add t:$sub %u
+design -reset
+
+# Near-miss: a signed sum with no spare bit wraps, so its MSB is not its sign. The
+# 8-bit link into the 8-bit add still chains, since both wrap alike.
+read_verilog <<EOT
+module signed_wrapping(input signed [7:0] a, b, input signed [15:0] c, output signed [15:0] y);
+	wire signed [7:0] t = a + b;
+	wire signed [7:0] u = t + a;
+	assign y = u + c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -load postopt
+select -assert-count 2 t:$add
+design -reset
+
+# Near-miss: bits above the link that are not its sign make the link read unsigned.
+# The exact signed link below it still chains.
+read_verilog <<EOT
+module signed_middle(input signed [7:0] a, b, c, input [2:0] hi, input signed [19:0] d, output signed [19:0] y);
+	wire signed [8:0] t = a + b;
+	wire signed [9:0] u = t + c;
+	assign y = $signed({hi, u}) + d;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -load postopt
+select -assert-count 2 t:$add
+design -reset
+
+# A link whose low bits go unread is a floor division. Rejoining moves those bits
+# below the zeros it adds under the other operand, which makes the link a column.
+read_verilog <<EOT
+module signed_truncated(input signed [7:0] a, b, c, input signed [15:0] d, output signed [15:0] y);
+	wire signed [9:0] t = a + b + c;
+	assign y = (t >>> 2) + d;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -load postopt
+select -assert-min 1 t:$fa
+select -assert-count 1 t:$add t:$sub %u
+design -reset
+
+# Near-miss: as a subtrahend the floor division's low bits would come out negated,
+# so it stays a sum of its own
+read_verilog <<EOT
+module signed_truncated_sub(input signed [7:0] a, b, c, input signed [15:0] d, output signed [15:0] y);
+	wire signed [9:0] t = a + b + c;
+	assign y = d - (t >>> 2);
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -load postopt
+select -assert-count 1 t:$sub
+select -assert-none t:$fa r:WIDTH>10 %i
+design -reset
+
+# Mixed signedness: a signed sum under an unsigned operand of the same consumer
+read_verilog <<EOT
+module signed_mixed(input signed [7:0] a, b, c, input [11:0] u, output signed [15:0] y);
+	wire signed [9:0] t = a + b + c;
+	assign y = t + $signed({1'b0, u});
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -reset
+
+# A sum the operands hold in 11 bits under a 32-bit result: the tree reduces 11
+# columns, and the sign of its sum fills the bits above
+read_verilog <<EOT
+module signed_narrowed(input signed [8:0] a, b, c, d, output [31:0] y);
+	wire signed [10:0] s0 = a + b;
+	wire signed [10:0] s1 = c + d;
+	assign y = {{21{s0[10]}}, s0} + {{21{s1[10]}}, s1};
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -load postopt
+select -assert-min 1 t:$fa
+select -assert-none t:$fa r:WIDTH>11 %i
+select -assert-none t:$add r:Y_WIDTH>11 %i
+design -reset
+
+# -min-width judges the width the tree would span, not the root's result
+read_verilog <<EOT
+module signed_narrowed_min(input signed [8:0] a, b, c, d, output [31:0] y);
+	wire signed [10:0] s0 = a + b;
+	wire signed [10:0] s1 = c + d;
+	assign y = {{21{s0[10]}}, s0} + {{21{s1[10]}}, s1};
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links -min-width 16
+design -load postopt
+select -assert-none t:$fa
+design -reset
+
+# Rejoining a child's stripped bits into its parent shifts the parent's own sum up,
+# so the adder above, which read that sum whole, now leaves its low bits unread.
+# Following the rejoin up the chain widens that adder too, keeping one tree.
+read_verilog <<EOT
+module signed_rejoin_chain(input signed [7:0] a, b, input signed [9:0] c, input signed [15:0] e, output signed [15:0] y);
+	wire signed [8:0] t;
+	wire signed [13:0] s;
+	// Declared top-down, so the rejoin pass meets the outer add before the one below it
+	assign y = (s >>> 3) + e;
+	assign s = t + (c <<< 3);
+	assign t = a + b;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_expr -fine
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -load postopt
+select -assert-min 1 t:$fa
+select -assert-count 1 t:$add t:$sub %u
+design -reset
