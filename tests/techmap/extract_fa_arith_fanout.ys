@@ -104,3 +104,30 @@ hierarchy -top tree_sub
 proc
 extract_fa -fa -arith-fanout tree_sub
 select -assert-count 7 tree_sub/t:$fa
+design -reset
+
+# Other logic on the same three inputs, here a & b & c into a mux, doesn't block the adder
+read_verilog <<EOT
+module and_mux(input a, b, c, sel, output s, co, y);
+	assign s = a ^ b ^ c;
+	assign co = (a & b) | (a & c) | (b & c);
+	assign y = sel ? (a & b & c) : 1'b0;
+endmodule
+EOT
+proc
+extract_fa -fa -arith-fanout
+select -assert-count 1 t:$fa
+design -reset
+
+# Only bit 0 of the word XNOR reaches the mux, so only the adder on bit 0 is left
+read_verilog <<EOT
+module xnor_bit(input [1:0] a, b, c, d, input sel, output [1:0] s, co, t, output y);
+	assign s = a ^ b ^ c;
+	assign co = (a & b) | (a & c) | (b & c);
+	assign t = s ~^ d;
+	assign y = sel ? t[0] : 1'b0;
+endmodule
+EOT
+proc
+extract_fa -fa -arith-fanout
+select -assert-count 1 t:$fa

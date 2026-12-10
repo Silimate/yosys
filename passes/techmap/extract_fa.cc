@@ -339,29 +339,34 @@ struct ExtractFaWorker
 		idict<SigBit> mixed;
 		if (!config.arith_fanout)
 			return mixed;
-		dict<SigBit, Cell*> arith_driver;
+		dict<SigBit, pair<Cell*, int>> arith_driver; // the driver, and the bit's index in it if it reads only that bit
 		for (auto cell : module->cells()) {
 			bool arith = cell->type.in(ID($add), ID($sub), ID($neg), ID($alu), ID($lcu), ID($fa), ID($macc), ID($macc_v2),
 					ID($pos), ID($buf), ID($not), ID($and), ID($or), ID($xor), ID($xnor), ID($_BUF_), ID($_NOT_), ID($_AND_),
 					ID($_NAND_), ID($_OR_), ID($_NOR_), ID($_XOR_), ID($_XNOR_), ID($_ANDNOT_), ID($_ORNOT_));
 			bool other = !arith && yosys_celltypes.cell_known(cell->type) && !cell->is_builtin_ff() && !cell->is_mem_cell();
-			for (auto &conn : cell->connections())
-				for (auto bit : sigmap(conn.second))
+			bool bitwise = cell->type.in(ID($pos), ID($buf), ID($not), ID($and), ID($or), ID($xor), ID($xnor)) &&
+					GetSize(cell->getPort(ID::A)) == GetSize(cell->getPort(ID::Y)) &&
+					(!cell->hasPort(ID::B) || GetSize(cell->getPort(ID::B)) == GetSize(cell->getPort(ID::Y)));
+			for (auto &conn : cell->connections()) {
+				SigSpec sig = sigmap(conn.second);
+				for (int i = 0; i < GetSize(sig); i++)
 					if (arith && cell->output(conn.first))
-						arith_driver[bit] = cell;
+						arith_driver[sig[i]] = {cell, bitwise ? i : -1};
 					else if (other && cell->input(conn.first))
-						mixed(bit);
+						mixed(sig[i]);
+			}
 		}
 		pool<Cell*> done;
 		for (int i = 0; i < GetSize(mixed); i++) {
-			SigBit bit = mixed[i];
-			Cell *cell = arith_driver.at(bit, nullptr);
-			// a word bitwise cell's bit reads only that bit of its inputs; any other cell is followed once
-			if (cell == nullptr || (!word_bit.count(bit) && !done.insert(cell).second))
+			auto it = arith_driver.find(mixed[i]);
+			// a bitwise cell's bit is followed on its own; any other cell once, all its inputs
+			if (it == arith_driver.end() || (it->second.second < 0 && !done.insert(it->second.first).second))
 				continue;
+			auto [cell, j] = it->second;
 			for (auto &conn : cell->connections())
 				if (cell->input(conn.first))
-					for (auto b : sigmap(word_bit.count(bit) ? SigSpec(conn.second[word_bit.at(bit)]) : conn.second))
+					for (auto b : sigmap(j < 0 ? conn.second : SigSpec(conn.second[j])))
 						mixed(b);
 		}
 		return mixed;
@@ -401,8 +406,9 @@ struct ExtractFaWorker
 			// SILIMATE: a full adder whose sum or carry reaches other logic is left as logic, to be merged with what it feeds
 			bool skip = false;
 			for (auto &it : func3.at(key))
-				for (auto bit : it.second)
-					skip |= mixed.count(bit) > 0;
+				if (it.first == xor3_func || it.first == xnor3_func || func3_maj_info.count(it.first))
+					for (auto bit : it.second)
+						skip |= mixed.count(bit) > 0;
 			if (skip)
 				continue;
 
