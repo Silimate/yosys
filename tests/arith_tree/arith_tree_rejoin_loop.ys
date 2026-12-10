@@ -34,3 +34,60 @@ wreduce
 opt_expr -fine
 opt_clean
 equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -reset
+
+# The loop check walks through an asynchronous memory read and an asynchronous
+# reset, which pass the low bits straight back into the sum.
+read_verilog <<EOT
+module rejoin_loop_mem(input clk, we, input [1:0] wa, input [7:0] wd, input [7:0] a, b, output [15:0] y);
+	reg [7:0] mem [0:3];
+	always @(posedge clk) if (we) mem[wa] <= wd;
+	wire [8:0] t = a + b;
+	assign y = (t >> 2) + mem[t[1:0]];
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_expr -fine
+opt_clean
+# equiv_opt takes no memories, so only check the sum keeps its own adder
+arith_tree -bit-offsets
+select -assert-count 2 t:$add
+design -reset
+
+read_verilog <<EOT
+module rejoin_loop_arst(input clk, input [7:0] a, b, d, output [15:0] y);
+	reg [7:0] q;
+	always @(posedge clk or posedge t[0]) if (t[0]) q <= 0; else q <= d;
+	wire [8:0] t = a + b;
+	assign y = (t >> 2) + q;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_expr -fine
+opt_clean
+equiv_opt -assert -async2sync arith_tree -bit-offsets
+design -load postopt
+select -assert-count 2 t:$add
+design -reset
+
+# A plain flop does end the path, so the rejoin goes ahead.
+read_verilog <<EOT
+module rejoin_dff(input clk, input [7:0] a, b, output [15:0] y);
+	reg [1:0] q;
+	always @(posedge clk) q <= t[1:0];
+	wire [8:0] t = a + b;
+	assign y = (t >> 2) + q;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_expr -fine
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets
+design -load postopt
+select -assert-count 1 t:$add

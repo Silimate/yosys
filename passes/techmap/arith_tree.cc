@@ -8,6 +8,7 @@
  */
 
 #include "kernel/compressor_tree.h"
+#include "kernel/ff.h"
 #include "kernel/macc.h"
 #include "kernel/newcelltypes.h"
 #include "kernel/sigtools.h"
@@ -69,29 +70,52 @@ static void rejoin_stripped_lsbs(Module *module, bool signed_links)
 	};
 	for (auto cell : module->cells())
 		index_ports(cell);
-	// Whether one of `targets` lies in the combinational fan-in of `parent`. A search
-	// that runs past its own budget, or the module's, answers yes, which only forgoes
-	// a rejoin.
+	// The inputs that reach a cell's output before the next clock edge: all of them, but
+	// only the asynchronous controls of a clocked flop. Flops keep their own, so cache it.
+	dict<Cell *, SigSpec> ff_fanin;
+	auto fanin = [&](Cell *cell) {
+		bool is_ff = StaticCellTypes::categories.is_ff(cell->type);
+		if (is_ff && ff_fanin.count(cell))
+			return ff_fanin.at(cell);
+		SigSpec sig;
+		if (is_ff) {
+			FfData ff(nullptr, cell);
+			if (ff.has_clk || ff.has_gclk) {
+				if (ff.has_arst)
+					sig.append(ff.sig_arst);
+				if (ff.has_aload)
+					sig.append({ff.sig_aload, ff.sig_ad});
+				if (ff.has_sr)
+					sig.append({ff.sig_set, ff.sig_clr});
+				return ff_fanin[cell] = sigmap(sig);
+			}
+		}
+		for (auto &[name, conn] : cell->connections())
+			if (cell->input(name))
+				sig.append(conn);
+		sig = sigmap(sig);
+		if (is_ff)
+			ff_fanin[cell] = sig;
+		return sig;
+	};
+	// Whether `parent`'s output depends on one of `bits` within a cycle. A search that runs
+	// past its own budget, or the module's, answers yes, which only forgoes a rejoin.
 	int module_budget = 1000000;
-	auto in_fanin = [&](Cell *parent, const pool<Cell *> &targets) {
+	auto in_fanin = [&](Cell *parent, const pool<SigBit> &bits) {
 		pool<Cell *> seen = {parent};
 		std::vector<Cell *> todo = {parent};
 		while (!todo.empty()) {
 			Cell *cell = todo.back();
 			todo.pop_back();
-			for (auto &[name, sig] : cell->connections()) {
-				if (!cell->input(name))
+			for (auto bit : fanin(cell)) {
+				if (bits.count(bit))
+					return true;
+				auto it = driver.find(bit);
+				if (it == driver.end() || !seen.insert(it->second).second)
 					continue;
-				for (auto bit : sigmap(sig)) {
-					auto it = driver.find(bit);
-					// A flop's output does not depend on what it reads in the same cycle
-					if (it == driver.end() || StaticCellTypes::Compat::mem_ff(it->second->type) ||
-					    !seen.insert(it->second).second)
-						continue;
-					if (targets.count(it->second) || GetSize(seen) > 5000 || --module_budget < 0)
-						return true;
-					todo.push_back(it->second);
-				}
+				if (GetSize(seen) > 5000 || --module_budget < 0)
+					return true;
+				todo.push_back(it->second);
 			}
 		}
 		return false;
@@ -117,15 +141,11 @@ static void rejoin_stripped_lsbs(Module *module, bool signed_links)
 				continue;
 			// A parent that also reads those low bits would end up reading its own sum,
 			// and so would any other reader of them that feeds the parent
-			pool<SigBit> reads = sigmap(SigSpec({parent->getPort(ID::A), parent->getPort(ID::B)})).to_sigbit_pool();
-			if (!sigmap(y.extract(0, k)).extract(reads).empty())
-				continue;
-			pool<Cell *> others;
-			for (auto bit : sigmap(y.extract(0, k)))
-				for (auto r : readers[bit])
-					if (r != parent)
-						others.insert(r);
-			if (!others.empty() && in_fanin(parent, others))
+			pool<SigBit> low = sigmap(y.extract(0, k)).to_sigbit_pool();
+			bool read = false;
+			for (auto bit : low)
+				read |= readers.count(bit) > 0;
+			if (read && in_fanin(parent, low))
 				continue;
 
 			// Adding zeros below the other operand passes the child's low bits through the parent's sum
