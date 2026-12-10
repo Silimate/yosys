@@ -51,3 +51,56 @@ EOT
 proc
 extract_fa -fa -arith-fanout
 select -assert-count 7 t:$fa
+design -reset
+
+# Only the adders feeding the mux are left: the second row feeds module outputs only
+read_verilog <<EOT
+module tree_tail(input [3:0] a, b, c, d, input sel, output [3:0] y, s, cy);
+	wire [3:0] x = a ^ b ^ c;
+	wire [3:0] w = (a & b) | (a & c) | (b & c);
+	wire [3:0] z = {w[2:0], 1'b0};
+	assign y = sel ? x : w;
+	assign s = x ^ z ^ d;
+	assign cy = (x & z) | (x & d) | (z & d);
+endmodule
+EOT
+proc
+equiv_opt -assert extract_fa -fa -arith-fanout
+design -load postopt
+select -assert-count 3 t:$fa
+design -reset
+
+# An adder found on inverted inputs too, as in a + ~b + c, is left with the other when its carries feed a mux
+read_verilog <<EOT
+module inv_mux(input [3:0] a, b, c, input sel, output [3:0] s, y);
+	wire [3:0] nb = ~b;
+	wire [3:0] co = (a & nb) | (a & c) | (nb & c);
+	assign s = a ^ nb ^ c;
+	assign y = sel ? co : 4'b0;
+endmodule
+EOT
+proc
+design -save inv
+extract_fa -fa -arith-fanout
+select -assert-none t:$fa
+design -load inv
+extract_fa -fa
+select -assert-min 1 t:$fa
+design -reset
+
+# A parameterized submodule's input ends the fanout like a module output
+read_verilog <<EOT
+module sink #(parameter W = 8) (input [W-1:0] a, b, output [W-1:0] y);
+	assign y = a & b;
+endmodule
+module tree_sub(input [3:0] a, b, c, d, output [3:0] y);
+	wire [3:0] x = a ^ b ^ c;
+	wire [3:0] w = (a & b) | (a & c) | (b & c);
+	wire [3:0] z = {w[2:0], 1'b0};
+	sink #(.W(4)) u (.a(x ^ z ^ d), .b((x & z) | (x & d) | (z & d)), .y(y));
+endmodule
+EOT
+hierarchy -top tree_sub
+proc
+extract_fa -fa -arith-fanout tree_sub
+select -assert-count 7 tree_sub/t:$fa

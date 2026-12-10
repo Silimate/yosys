@@ -56,7 +56,7 @@ struct ExtractFaWorker
 	SigMap &sigmap;
 
 	dict<SigBit, Cell*> driver;
-	dict<SigBit, int> word_bit; // SILIMATE: each output bit of a word bitwise cell, by its index in the cell
+	dict<SigBit, int> word_bit; // SILIMATE: each output bit of a wide word bitwise cell, by its index in the cell
 	pool<SigBit> handled_bits;
 
 	const int xor2_func = 0x6, xnor2_func = 0x9;
@@ -87,29 +87,24 @@ struct ExtractFaWorker
 	{
 		for (auto cell : module->selected_cells())
 		{
-			// SILIMATE: each bit of a word bitwise cell is a gate like any other, bit i reading bit i of its
-			// inputs, so adders written on words are found before they are split into gates
-			if (cell->type.in(ID($not), ID($and), ID($or), ID($xor))) {
-				SigSpec y = sigmap(cell->getPort(ID::Y));
-				if (GetSize(cell->getPort(ID::A)) != GetSize(y) || (cell->hasPort(ID::B) && GetSize(cell->getPort(ID::B)) != GetSize(y)))
-					continue;
-				for (int i = 0; i < GetSize(y); i++) {
-					log_assert(driver.count(y[i]) == 0);
-					driver[y[i]] = cell;
-					word_bit[y[i]] = i;
-				}
-				continue;
-			}
+			// SILIMATE: each bit of a word bitwise cell is a gate like any other, reading the same bit of its inputs
+			bool bit_cell = cell->type.in(ID($not), ID($and), ID($or), ID($xor)) &&
+					GetSize(cell->getPort(ID::A)) == GetSize(cell->getPort(ID::Y)) &&
+					(!cell->hasPort(ID::B) || GetSize(cell->getPort(ID::B)) == GetSize(cell->getPort(ID::Y)));
 			// SILIMATE: so is abc -g XOR3/XOR4's reduction, so a full adder's sum may be one
-			bool bit_cell = cell->type.in(ID($reduce_xor), ID($reduce_xnor)) &&
-					GetSize(cell->getPort(ID::Y)) == 1 && GetSize(cell->getPort(ID::A)) <= 4;
+			bit_cell = bit_cell || (cell->type.in(ID($reduce_xor), ID($reduce_xnor)) &&
+					GetSize(cell->getPort(ID::Y)) == 1 && GetSize(cell->getPort(ID::A)) <= 4);
 			if (bit_cell || cell->type.in( ID($_BUF_), ID($_NOT_), ID($_AND_), ID($_NAND_), ID($_OR_), ID($_NOR_),
 					ID($_XOR_), ID($_XNOR_), ID($_ANDNOT_), ID($_ORNOT_), ID($_MUX_), ID($_NMUX_),
 					ID($_AOI3_), ID($_OAI3_), ID($_AOI4_), ID($_OAI4_)))
 			{
-				SigBit y = sigmap(SigBit(cell->getPort(ID::Y)));
-				log_assert(driver.count(y) == 0);
-				driver[y] = cell;
+				SigSpec y = sigmap(cell->getPort(ID::Y));
+				for (int i = 0; i < GetSize(y); i++) {
+					log_assert(driver.count(y[i]) == 0);
+					driver[y[i]] = cell;
+					if (GetSize(y) > 1)
+						word_bit[y[i]] = i;
+				}
 			}
 		}
 
@@ -171,38 +166,30 @@ struct ExtractFaWorker
 		}
 	}
 
-	// SILIMATE: evaluate the cone one bit at a time, as ConstEval would need every bit of a word cell's ports
-	bool eval_bit(SigBit bit, dict<SigBit, State> &val, State &out)
+	// SILIMATE: ce.eval(sig), one bit of a word bitwise cell at a time, as ConstEval would need every bit of its ports
+	bool eval(SigSpec &sig)
 	{
-		if (!bit.wire) {
-			out = bit.data;
-			return true;
-		}
-		if (val.count(bit)) {
-			out = val.at(bit);
-			return out != State::Sm; // Sm marks a bit being evaluated, so a loop fails
-		}
-		if (driver.count(bit) == 0)
-			return false;
-		Cell *cell = driver.at(bit);
-		val[bit] = State::Sm;
-		std::vector<Const> args;
-		for (auto port : {ID::A, ID::B, ID::C, ID::S, ID::D}) {
-			if (!cell->hasPort(port))
+		for (auto bit : sig) {
+			if (!ce.values_map(bit).wire)
 				continue;
-			SigSpec sig = sigmap(cell->getPort(port));
-			if (word_bit.count(bit))
-				sig = sig[word_bit.at(bit)];
-			std::vector<State> bits;
-			for (auto b : sig) {
-				bits.push_back(State::Sx);
-				if (!eval_bit(b, val, bits.back()))
+			if (!driver.count(bit))
+				return false;
+			Cell *cell = driver.at(bit);
+			std::vector<Const> args;
+			for (auto port : {ID::A, ID::B, ID::C, ID::D, ID::S}) {
+				if (!cell->hasPort(port))
+					continue;
+				SigSpec in = sigmap(word_bit.count(bit) ? SigSpec(cell->getPort(port)[word_bit.at(bit)]) : cell->getPort(port));
+				if (!eval(in))
 					return false;
+				args.push_back(in.as_const());
 			}
-			args.push_back(Const(bits));
+			args.resize(4);
+			// a word cell's bit alone, as evaluating the whole cell for each bit is quadratic in its width
+			ce.set(bit, (word_bit.count(bit) ? CellTypes::eval(cell->type, args[0], args[1], false, false, 1) :
+					CellTypes::eval(cell, args[0], args[1], args[2], args[3]))[0]);
 		}
-		args.resize(4);
-		out = val[bit] = CellTypes::eval(cell, args[0], args[1], args[2], args[3])[0];
+		sig = ce.values_map(sig);
 		return true;
 	}
 
@@ -221,14 +208,21 @@ struct ExtractFaWorker
 				bool a_value = (i & 1) != 0;
 				bool b_value = (i & 2) != 0;
 
-				dict<SigBit, State> val = {{A, a_value ? State::S1 : State::S0}, {B, b_value ? State::S1 : State::S0}};
-				State sig;
+				ce.push();
+				ce.set(A, a_value ? State::S1 : State::S0);
+				ce.set(B, b_value ? State::S1 : State::S0);
 
-				if (!eval_bit(root, val, sig))
+				SigSpec sig = root;
+
+				if (!eval(sig)) { // SILIMATE
+					ce.pop();
 					return;
+				}
 
 				if (sig == State::S1)
 					func |= 1 << i;
+
+				ce.pop();
 			}
 
 			// log("%04d %s %s -> %s\n", bindec(func), log_signal(A), log_signal(B), log_signal(root));
@@ -255,15 +249,22 @@ struct ExtractFaWorker
 				bool b_value = (i & 2) != 0;
 				bool c_value = (i & 4) != 0;
 
-				dict<SigBit, State> val = {{A, a_value ? State::S1 : State::S0}, {B, b_value ? State::S1 : State::S0},
-						{C, c_value ? State::S1 : State::S0}};
-				State sig;
+				ce.push();
+				ce.set(A, a_value ? State::S1 : State::S0);
+				ce.set(B, b_value ? State::S1 : State::S0);
+				ce.set(C, c_value ? State::S1 : State::S0);
 
-				if (!eval_bit(root, val, sig))
+				SigSpec sig = root;
+
+				if (!eval(sig)) { // SILIMATE
+					ce.pop();
 					return;
+				}
 
 				if (sig == State::S1)
 					func |= 1 << i;
+
+				ce.pop();
 			}
 
 			// log("%08d %s %s %s -> %s\n", bindec(func), log_signal(A), log_signal(B), log_signal(C), log_signal(root));
@@ -306,10 +307,8 @@ struct ExtractFaWorker
 			for (auto port : {ID::A, ID::B, ID::C, ID::D, ID::S}) {
 				if (!cell->hasPort(port))
 					continue;
-				SigSpec sig = sigmap(cell->getPort(port));
-				if (word_bit.count(bit)) // SILIMATE: a word bitwise cell's bit reads only that bit of its inputs
-					sig = sig[word_bit.at(bit)];
-				for (auto bit : sig) // SILIMATE: a reduction's port has several bits
+				// SILIMATE: a reduction's port has several bits; a word bitwise cell's bit reads only that bit of its inputs
+				for (auto bit : sigmap(word_bit.count(bit) ? SigSpec(cell->getPort(port)[word_bit.at(bit)]) : cell->getPort(port)))
 					if (bit.wire)
 						new_leaves.insert(bit);
 			}
@@ -325,94 +324,46 @@ struct ExtractFaWorker
 	{
 		Cell *cell = driver.at(bit);
 		SigSpec y = cell->getPort(ID::Y);
-		int i = word_bit.count(bit) ? word_bit.at(bit) : 0; // SILIMATE: of a word bitwise cell, only this bit
+		int i = word_bit.at(bit, 0); // SILIMATE: of a word bitwise cell, only this bit
 		if (sigmap(y[i]) == bit) {
-			y.replace(i, module->addWire(NEW_ID2_SUFFIX("y"))); // SILIMATE: Improve the naming
+			y[i] = module->addWire(NEW_ID2_SUFFIX("y")); // SILIMATE: Improve the naming
 			cell->setPort(ID::Y, y);
 			module->connect(bit, new_driver);
 		}
 	}
 
-	// SILIMATE: the bits whose fanout, through adders and AND/OR/XOR/NOT gates up to registers and module outputs,
-	// reaches any other logic, such as a mux, compare or reduction
-	pool<SigBit> mixed_bits()
+	// SILIMATE: with -arith-fanout, the bits whose fanout, through adders and AND/OR/XOR/NOT gates up to registers and
+	// module outputs, reaches other logic such as a mux, compare or reduction
+	idict<SigBit> mixed_bits()
 	{
-		auto arith = [](Cell *cell) {
-			return cell->type.in(ID($add), ID($sub), ID($neg), ID($alu), ID($lcu), ID($fa), ID($macc), ID($macc_v2),
-					ID($pos), ID($not), ID($and), ID($or), ID($xor), ID($xnor), ID($_BUF_), ID($_NOT_), ID($_AND_),
-					ID($_NAND_), ID($_OR_), ID($_NOR_), ID($_XOR_), ID($_XNOR_), ID($_ANDNOT_), ID($_ORNOT_));
-		};
-		dict<SigBit, Cell*> arith_driver;
-		std::vector<SigBit> queue;
-		for (auto cell : module->cells()) {
-			bool through = arith(cell);
-			bool other = !through && cell->type.begins_with("$") && !cell->is_builtin_ff() && !cell->is_mem_cell();
-			for (auto &conn : cell->connections())
-				for (auto bit : sigmap(conn.second))
-					if (through && cell->output(conn.first))
-						arith_driver[bit] = cell;
-					else if (other && cell->input(conn.first))
-						queue.push_back(bit);
-		}
-		pool<SigBit> mixed;
-		pool<Cell*> done;
-		while (!queue.empty()) {
-			SigBit bit = queue.back();
-			queue.pop_back();
-			if (!mixed.insert(bit).second || !arith_driver.count(bit))
-				continue;
-			Cell *cell = arith_driver.at(bit);
-			// a word bitwise cell's bit reads only that bit of its inputs; any other cell is followed once, all inputs
-			if (!word_bit.count(bit) && !done.insert(cell).second)
-				continue;
-			for (auto &conn : cell->connections()) {
-				if (!cell->input(conn.first))
-					continue;
-				SigSpec sig = conn.second;
-				if (word_bit.count(bit))
-					sig = sig[word_bit.at(bit)];
-				for (auto b : sigmap(sig))
-					queue.push_back(b);
-			}
-		}
-		return mixed;
-	}
-
-	// SILIMATE: with -arith-fanout, the full adders in groups feeding other logic, a group being the adders joined where
-	// one's sum or carry is another's input. These are left as logic, which the logic optimizer merges with the logic
-	// around them where adder cells would not let it
-	pool<tuple<SigBit, SigBit, SigBit>> mixed_groups()
-	{
-		pool<tuple<SigBit, SigBit, SigBit>> mixed;
+		idict<SigBit> mixed;
 		if (!config.arith_fanout)
 			return mixed;
-		std::vector<tuple<SigBit, SigBit, SigBit>> keys;
-		dict<SigBit, int> root_key;
-		for (auto &key : xorxnor3) {
-			bool adder = false;
-			for (auto &it : func3.at(key))
-				adder |= func3_maj_info.count(it.first) > 0;
-			if (!adder)
-				continue;
-			for (auto &it : func3.at(key))
-				for (auto bit : it.second)
-					root_key[bit] = GetSize(keys);
-			keys.push_back(key);
+		dict<SigBit, Cell*> arith_driver;
+		for (auto cell : module->cells()) {
+			bool arith = cell->type.in(ID($add), ID($sub), ID($neg), ID($alu), ID($lcu), ID($fa), ID($macc), ID($macc_v2),
+					ID($pos), ID($buf), ID($not), ID($and), ID($or), ID($xor), ID($xnor), ID($_BUF_), ID($_NOT_), ID($_AND_),
+					ID($_NAND_), ID($_OR_), ID($_NOR_), ID($_XOR_), ID($_XNOR_), ID($_ANDNOT_), ID($_ORNOT_));
+			bool other = !arith && yosys_celltypes.cell_known(cell->type) && !cell->is_builtin_ff() && !cell->is_mem_cell();
+			for (auto &conn : cell->connections())
+				for (auto bit : sigmap(conn.second))
+					if (arith && cell->output(conn.first))
+						arith_driver[bit] = cell;
+					else if (other && cell->input(conn.first))
+						mixed(bit);
 		}
-		mfp<int> groups;
-		for (int i = 0; i < GetSize(keys); i++)
-			for (auto bit : {get<0>(keys[i]), get<1>(keys[i]), get<2>(keys[i])})
-				if (root_key.count(bit))
-					groups.merge(i, root_key.at(bit));
-		pool<SigBit> bits = mixed_bits();
-		pool<int> roots;
-		for (auto &it : root_key)
-			if (bits.count(it.first))
-				roots.insert(groups.find(it.second));
-		for (int i = 0; i < GetSize(keys); i++)
-			if (roots.count(groups.find(i)))
-				mixed.insert(keys[i]);
-		log("  %d of %d full adders feed other logic and are left as they are.\n", GetSize(mixed), GetSize(keys));
+		pool<Cell*> done;
+		for (int i = 0; i < GetSize(mixed); i++) {
+			SigBit bit = mixed[i];
+			Cell *cell = arith_driver.at(bit, nullptr);
+			// a word bitwise cell's bit reads only that bit of its inputs; any other cell is followed once
+			if (cell == nullptr || (!word_bit.count(bit) && !done.insert(cell).second))
+				continue;
+			for (auto &conn : cell->connections())
+				if (cell->input(conn.first))
+					for (auto b : sigmap(word_bit.count(bit) ? SigSpec(conn.second[word_bit.at(bit)]) : conn.second))
+						mixed(b);
+		}
 		return mixed;
 	}
 
@@ -444,10 +395,15 @@ struct ExtractFaWorker
 				log("    extracted %d three-input functions\n", count_func3);
 		}
 
-		pool<tuple<SigBit, SigBit, SigBit>> mixed = mixed_groups(); // SILIMATE
+		idict<SigBit> mixed = mixed_bits(); // SILIMATE
 		for (auto &key : xorxnor3)
 		{
-			if (mixed.count(key)) // SILIMATE
+			// SILIMATE: a full adder whose sum or carry reaches other logic is left as logic, to be merged with what it feeds
+			bool skip = false;
+			for (auto &it : func3.at(key))
+				for (auto bit : it.second)
+					skip |= mixed.count(bit) > 0;
+			if (skip)
 				continue;
 
 			SigBit A = get<0>(key);
@@ -706,8 +662,8 @@ struct ExtractFaPass : public Pass {
 		log("        Set maximum breadth for extracted logic cones (default=6)\n");
 		log("\n");
 		log("    -arith-fanout\n"); // SILIMATE
-		log("        Only extract groups of full adders whose fanout, up to registers and module\n");
-		log("        outputs, is only adders and AND/OR/XOR/NOT gates\n");
+		log("        Only extract full adders whose fanout, up to registers and module outputs,\n");
+		log("        is only adders and AND/OR/XOR/NOT gates\n");
 		log("\n");
 		log("    -v\n");
 		log("        Verbose output\n");
