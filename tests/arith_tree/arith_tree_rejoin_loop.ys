@@ -1,0 +1,36 @@
+# Rejoining moves a child's low bits onto its parent's result. A second rejoin one
+# level up must not move them onto a sum that a reader of those bits (t2) feeds,
+# or that reader ends up inside the tree that computes them.
+read_verilog <<EOT
+module rejoin_loop(input [7:0] i0, i3, input [2:0] i1, input [6:0] i1b, output [15:0] y);
+	wire [8:0] t0 = i3 + i0;
+	wire [9:0] t3 = t0 + (i1 << 5);
+	wire [9:0] t2 = i1b + t0;
+	wire [15:0] t5 = t3 + (t2 << 5);
+	assign y = t5;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_expr -fine
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links
+design -reset
+
+read_verilog <<EOT
+module rejoin_loop_signed(input signed [7:0] i0, input signed [3:0] i3, input signed [2:0] i1, input [5:0] i2, output [22:0] y);
+	wire signed [12:0] t0 = i3 - i0;
+	wire signed [10:0] t1 = i3 + (i2 <<< 1);
+	wire signed [17:0] t2 = (t1 >>> 1) + t0;
+	wire signed [16:0] t3 = (t0 >>> 2) + (i1 <<< 3);
+	wire signed [23:0] t5 = t3 + (t2 <<< 3);
+	assign y = $signed({{1{t5[23]}}, t5}) + t0;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_expr -fine
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
