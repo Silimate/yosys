@@ -332,7 +332,7 @@ struct ExtractFaWorker
 		}
 	}
 
-	// SILIMATE: with -arith-fanout, the bits whose fanout, through adders and AND/OR/XOR/NOT cells up to registers and
+	// SILIMATE: with -arith-fanout, the bits whose fanout, through adders and AND/OR/XOR/NOT gates up to registers and
 	// module outputs, reaches other logic such as a mux, compare or reduction
 	idict<SigBit> mixed_bits()
 	{
@@ -342,7 +342,9 @@ struct ExtractFaWorker
 		dict<SigBit, pair<Cell*, int>> arith_driver; // the driver, and the bit's index in it if it reads only that bit
 		for (auto cell : module->cells()) {
 			bool bitwise = cell->type.in(ID($pos), ID($buf), ID($not), ID($and), ID($or), ID($xor), ID($xnor));
-			bool arith = bitwise || cell->type.in(ID($add), ID($sub), ID($neg), ID($alu), ID($lcu), ID($fa), ID($macc), ID($macc_v2));
+			bool arith = bitwise || cell->type.in(ID($add), ID($sub), ID($neg), ID($alu), ID($lcu), ID($fa), ID($macc), ID($macc_v2),
+					ID($_BUF_), ID($_NOT_), ID($_AND_), ID($_NAND_), ID($_OR_), ID($_NOR_), ID($_XOR_), ID($_XNOR_), ID($_ANDNOT_),
+					ID($_ORNOT_));
 			bool other = !arith && yosys_celltypes.cell_known(cell->type) && !cell->is_builtin_ff() && !cell->is_mem_cell();
 			// with ports of one width, each bit of a bitwise cell reads only that bit of its inputs
 			bool per_bit = bitwise && GetSize(cell->getPort(ID::A)) == GetSize(cell->getPort(ID::Y)) &&
@@ -668,7 +670,7 @@ struct ExtractFaPass : public Pass {
 		log("\n");
 		log("    -arith-fanout\n"); // SILIMATE
 		log("        Only extract full adders whose fanout, up to registers and module outputs,\n");
-		log("        is only adders and word-level AND/OR/XOR/NOT cells\n");
+		log("        is only adders and AND/OR/XOR/NOT gates\n");
 		log("\n");
 		log("    -v\n");
 		log("        Verbose output\n");
