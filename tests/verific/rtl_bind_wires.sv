@@ -20,3 +20,18 @@ module regs (input logic clk, input logic [3:0] d);
   always_ff @(posedge clk)
     mem[3] <= d;
 endmodule
+
+// Arrays imported as memories: 2-D, descending, and of structs
+module mems (input logic clk, input logic [1:0] i, input logic [7:0] d, input ab_t e,
+             output logic [7:0] q, output ab_t t);
+  (* force_ram *) logic [7:0] m2d [0:3][0:3];
+  (* force_ram *) logic [7:0] down [3:0];
+  (* force_ram *) ab_t ms [0:3];
+  always_ff @(posedge clk) begin
+    m2d[i][i] <= d;
+    down[i] <= d;
+    ms[i] <= e;
+  end
+  assign q = m2d[i][~i] ^ down[~i];
+  assign t = ms[~i];
+endmodule

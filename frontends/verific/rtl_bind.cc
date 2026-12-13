@@ -362,30 +362,32 @@ std::optional<RtlBinder::Location> RtlBinder::decode_register(const std::string 
 	return loc;
 }
 
-// Same decode, but from a wire name (`foo`, `foo[3]`, `s.a`) instead of `foo_reg`
+// Same decode, but from a net name (`foo`, `foo[3]`, `s.a`) instead of `foo_reg`
+std::optional<RtlBinder::Location> RtlBinder::place(const std::string &name) const
+{
+	std::string var;
+	std::vector<Step> steps;
+	if (const TypeRange *head = find_variable(name, var, steps)) {
+		std::vector<WalkPoint> points = walk(head, steps);
+		if (!points.empty())
+			return locate(var, points, points.size() - 1); // the net is exactly the last step
+	}
+	return std::nullopt;
+}
+
 const RtlBinder::Location *RtlBinder::place_net(RTLIL::Wire *wire)
 {
 	if (!wire || !wire->name.isPublic())
 		return nullptr;
 	auto it = net_places.find(wire);
-	if (it == net_places.end()) {
-		std::string var;
-		std::vector<Step> steps;
-		std::optional<Location> loc;
-		if (const TypeRange *head = find_variable(wire->name.unescape(), var, steps)) {
-			std::vector<WalkPoint> points = walk(head, steps);
-			if (!points.empty())
-				loc = locate(var, points, points.size() - 1); // the wire is exactly the last step
-		}
-		it = net_places.emplace(wire, loc).first;
-	}
+	if (it == net_places.end())
+		it = net_places.emplace(wire, place(wire->name.unescape())).first;
 	return it->second ? &*it->second : nullptr;
 }
 
-// List the variable a wire is part of in `rtl_bind_dims` and `rtl_bind_members`, see rtl_bind.h
-void RtlBinder::list_variable(RTLIL::Wire *wire)
+// List the variable a net is part of in `rtl_bind_dims` and `rtl_bind_members`, see rtl_bind.h
+void RtlBinder::list_variable(const Location *loc)
 {
-	const Location *loc = place_net(wire);
 	if (!loc)
 		return;
 	Shape shape;
@@ -473,7 +475,13 @@ void RtlBinder::finish(RTLIL::Module *module)
 		log("  RTL bind of module %s: %d register bit(s) placed from their register name, %d from their net, %d unbound.\n",
 				log_id(module->name), decoded_bits, fallback_bits, missing_bits);
 	for (auto wire : module->wires())
-		list_variable(wire);
+		list_variable(place_net(wire));
+	// A memory (an array Verific extracts as a RAM, e.g. `force_ram`) is one flat `$mem`, so this
+	// is where a reader finds its declared shape
+	for (auto &it : module->memories)
+		if (it.first.isPublic())
+			if (std::optional<Location> loc = place(it.first.unescape()))
+				list_variable(&*loc);
 	std::string dims;
 	for (auto &it : obj_dims)
 		dims += (dims.empty() ? "" : " ") + it.first + "=" + it.second;
