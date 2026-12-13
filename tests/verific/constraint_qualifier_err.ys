@@ -1,0 +1,4 @@
+# A static out-of-class body does not match a default prototype
+logger -expect log "VERI-1623\] .*constraint_qualifier_err.sv:7: static qualifier for constraint block 'c_default' does not match prototype" 1
+logger -expect error "Reading Verilog/SystemVerilog sources failed" 1
+verific -sv constraint_qualifier_err.sv

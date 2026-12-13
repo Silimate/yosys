@@ -1,0 +1,5 @@
+# default and local constraint prototypes are not static, so plain out-of-class bodies match them
+logger -expect warning "VERI-1706\] .*constraint_qualifier.sv:4: unexpected 'default'" 1
+logger -expect warning "VERI-1710\] .*constraint_qualifier.sv:5: local qualifier cannot precede a constraint declaration" 1
+logger -expect-no-warnings
+verific -sv constraint_qualifier.sv
