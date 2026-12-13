@@ -16,7 +16,8 @@ read_verilog write_gzip.v
 hierarchy -top top
 select -assert-any top
 
-# Larger than the gzip stream's 4 KiB buffer, so the buffer fills and flushes mid-write
+# Larger than the gzip stream's 4 KiB buffer, so the buffer fills and flushes mid-write;
+# compare bytes, since lost or doubled bytes at the boundary could still parse
 design -reset
 read_verilog <<EOT
 module top(input [1023:0] a, b, output [1023:0] y);
@@ -25,7 +26,9 @@ for (i = 0; i < 1024; i = i + 1)
 	assign y[i] = a[i] ^ b[i];
 endmodule
 EOT
+write_rtlil temp/write_gzip.il
 write_rtlil temp/write_gzip.il.gz
+! gunzip -c temp/write_gzip.il.gz | cmp - temp/write_gzip.il
 design -reset
 read_rtlil temp/write_gzip.il.gz
 select -assert-count 1024 t:$xor
