@@ -39,7 +39,49 @@ struct ArithTreeOptions {
 	bool cell_fa = false;
 	// Expand a product a chain is the only reader of into the chain's own tree
 	bool fma_chains = false;
+	// Chain each $neg as the difference 0 - A
+	bool neg_links = false;
 };
+
+// -neg-links: a negation is a difference from zero, which the chain rules already cover
+static pool<IdString> neg_to_sub(Module *module)
+{
+	pool<IdString> rewritten;
+	for (auto cell : module->cells()) {
+		if (cell->type != ID($neg))
+			continue;
+		cell->type = ID($sub);
+		cell->setPort(ID::B, cell->getPort(ID::A));
+		cell->setPort(ID::A, State::S0);
+		cell->setParam(ID::B_SIGNED, cell->getParam(ID::A_SIGNED));
+		cell->fixup_parameters();
+		rewritten.insert(cell->name);
+	}
+	return rewritten;
+}
+
+// A rewritten negation that joined no tree goes back to the $neg it was
+static void sub_to_neg(Module *module, const pool<IdString> &rewritten)
+{
+	int chained = 0;
+	for (auto name : rewritten) {
+		Cell *cell = module->cell(name);
+		if (cell == nullptr) {
+			chained++;
+			continue;
+		}
+		if (cell->type != ID($sub) || !cell->getPort(ID::A).is_fully_zero())
+			continue;
+		cell->type = ID($neg);
+		cell->setPort(ID::A, cell->getPort(ID::B));
+		cell->unsetPort(ID::B);
+		cell->unsetParam(ID::B_SIGNED);
+		cell->unsetParam(ID::B_WIDTH);
+		cell->fixup_parameters();
+	}
+	if (chained)
+		log("Chained %d negation(s) into trees in %s.\n", chained, log_id(module));
+}
 
 // Widen each adder back over the low bits opt_expr stripped from it, so the adder feeding it has one reader
 static void rejoin_stripped_lsbs(Module *module, bool signed_links)
@@ -192,6 +234,8 @@ struct ArithTreeWorker {
 	const ArithTreeOptions &opt;
 	Module *module;
 	SigMap sigmap;
+	// -neg-links: the $neg cells rewritten as 0 - A for this pass
+	const pool<IdString> &negs;
 
 	dict<SigBit, pool<Cell *>> bit_consumers;
 	dict<SigBit, int> fanout;
@@ -231,7 +275,8 @@ struct ArithTreeWorker {
 		int offset = 0;
 	};
 
-	ArithTreeWorker(const ArithTreeOptions &opt, Module *module) : opt(opt), module(module), sigmap(module)
+	ArithTreeWorker(const ArithTreeOptions &opt, Module *module, const pool<IdString> &negs) :
+		opt(opt), module(module), sigmap(module), negs(negs)
 	{
 		// Build traversal data
 		for (auto cell : module->cells()) {
@@ -1035,6 +1080,9 @@ struct ArithTreeWorker {
 				bool port_signed = cell->getParam(name == ID::A ? ID::A_SIGNED : ID::B_SIGNED).as_bool();
 				bool neg = cell_neg ^ (name == ID::B && b_sub);
 				auto take = [&](SigSpec sig, bool is_signed, int offset) {
+					// The zero a negation subtracts from adds nothing, so it takes no row
+					if (name == ID::A && negs.count(cell->name) && sig.is_fully_zero())
+						return;
 					// Constant-zero low bits only scale the operand, and
 					// -(v << k) == (-v) << k, so move them into the column
 					// either way. A product added at a bit offset reaches the
@@ -1433,13 +1481,29 @@ struct ArithTreeWorker {
 		auto parent_of = find_parents(candidates, link_off);
 		auto [children_of, has_parent] = invert_parent_map(parent_of);
 
-		pool<Cell *> to_remove;
-		for (auto root : candidates) {
-			if (has_parent.count(root) || to_remove.count(root))
-				continue; // Not a tree root
+		std::vector<Cell *> roots;
+		for (auto cell : candidates)
+			if (!has_parent.count(cell))
+				roots.push_back(cell);
 
-			if (GetSize(root->getPort(ID::Y)) < opt.min_width)
+		// -neg-links: a negation whose chain is refused leaves the sum it negates to reduce
+		// on its own, as it would have without the flag
+		auto refuse = [&](Cell *root) {
+			if (negs.count(root->name) && children_of.count(root))
+				for (auto child : children_of.at(root))
+					roots.push_back(child);
+		};
+
+		pool<Cell *> to_remove;
+		for (int i = 0; i < GetSize(roots); i++) {
+			Cell *root = roots[i];
+			if (to_remove.count(root))
 				continue;
+
+			if (GetSize(root->getPort(ID::Y)) < opt.min_width) {
+				refuse(root);
+				continue;
+			}
 
 			pool<Cell *> chain = collect_chain(root, children_of);
 			if (chain.size() < 2)
@@ -1449,8 +1513,10 @@ struct ArithTreeWorker {
 			std::vector<int> neg_offsets;
 			pool<Cell *> chain_fused;
 			auto operands = extract_chain_operands(chain, root, parent_of, link_off, neg_offsets, chain_fused);
-			if (operands.size() < 3 && chain_fused.empty())
+			if (operands.size() < 3 && chain_fused.empty()) {
+				refuse(root);
 				continue;
+			}
 
 			// -signed-links: a sum that can go negative, read into a wider result, carries
 			// its sign through every column above the bits its operands need. It reduces
@@ -1465,8 +1531,10 @@ struct ArithTreeWorker {
 						w = n;
 						break;
 					}
-				if (w < opt.min_width)
+				if (w < opt.min_width) {
+					refuse(root);
 					continue;
+				}
 			}
 
 			// Only -bit-offsets can put an operand above the result LSB, so this
@@ -1622,6 +1690,12 @@ struct ArithTreePass : public Pass {
 		log("        every signed adder narrower than its consumer ends a chain and keeps\n");
 		log("        its own carry-propagate adder.\n");
 		log("\n");
+		log("    -neg-links\n");
+		log("        Also chain a $neg as the difference 0 - A, under the same rules as a\n");
+		log("        $sub. Signed digits written as -(x << k) then reduce as one tree, as\n");
+		log("        the same digits written as subtractions do. A $neg that joins no\n");
+		log("        tree stays a $neg.\n");
+		log("\n");
 		log("    -cell-fa\n");
 		log("        Schedule the tree at the depths of a cell library's full adder,\n");
 		log("        whose carry is one gate from any input and whose sum is two gates\n");
@@ -1697,6 +1771,10 @@ struct ArithTreePass : public Pass {
 				opt.cell_fa = true;
 				continue;
 			}
+			if (arg == "-neg-links") {
+				opt.neg_links = true;
+				continue;
+			}
 			if (arg == "-min-width" && argidx + 1 < args.size()) {
 				opt.min_width = atoi(args[++argidx].c_str());
 				continue;
@@ -1707,11 +1785,13 @@ struct ArithTreePass : public Pass {
 
 		int prefix_cmos = 0, prefix_kept = 0;
 		for (auto mod : design->selected_modules()) {
+			pool<IdString> negs = opt.neg_links ? neg_to_sub(mod) : pool<IdString>();
 			// Rejoining moves the parent's other operand up a column, which only -bit-offsets can chain
 			if (opt.bit_offsets)
 				rejoin_stripped_lsbs(mod, opt.signed_links);
-			ArithTreeWorker worker(opt, mod);
+			ArithTreeWorker worker(opt, mod, negs);
 			worker.run();
+			sub_to_neg(mod, negs);
 			prefix_cmos += worker.prefix_cmos;
 			prefix_kept += worker.prefix_kept;
 		}
