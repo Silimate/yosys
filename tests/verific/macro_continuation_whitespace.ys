@@ -1,4 +1,7 @@
-# White space after a macro's continuation backslash does not end the macro
+# A space, tab or formfeed after a macro's continuation backslash does not end the macro,
+# except inside a string or when the backslash ends an escaped name
+logger -expect warning "VERI-1951\] .*macro_continuation_whitespace.sv:8: unterminated string literal continues onto next line" 1
+logger -expect-no-warnings
 verific -sv macro_continuation_whitespace.sv
 verific -import top
-sat -verify -prove y 3 top
+sat -verify -set a 4 -prove y 3 -prove y_tab 5 -prove y_ff 9 -prove y_string 5 -prove y_esc 10 -prove y_esc_cont 7 -prove flush_string 16'h6162 top

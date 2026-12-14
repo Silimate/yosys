@@ -4068,10 +4068,14 @@ void verific_setup()
 	// RuntimeFlags::SetVar("veri_allow_any_ram_in_loop", 1);  // SILIMATE: control this externally
 	RuntimeFlags::SetVar("veri_replace_const_exprs", 1);
 	// SILIMATE: accept code other tools accept: white space after a macro's
-	// continuation backslash, and checker as a name
+	// continuation backslash, and checker and table as names
 	RuntimeFlags::SetVar("veri_allow_whitespace_after_backslash_in_multi_line_macro", 1);
 #ifdef SILIMATE_VERIFIC_EXTENSIONS
 	RuntimeFlags::SetVar("veri_allow_checker_as_name", 1);
+	RuntimeFlags::SetVar("veri_allow_table_as_identifier", 1);
+	// takes precedence over the flag above: also a formfeed, but white space after the
+	// backslash inside a string still ends the macro
+	RuntimeFlags::SetVar("veri_tolerate_whitespace_after_line_continuation", 1);
 #endif
 #endif
 #ifdef VERIFIC_VHDL_SUPPORT
