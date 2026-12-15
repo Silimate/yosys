@@ -578,18 +578,19 @@ struct McmWorker {
 		SigSpec input = group.input;
 		input.extend_u0(plan.demand.at(1), group.is_signed);
 		nodes.emplace(1, std::move(input));
+		RTLIL::Cell *cell = group.items[plan.active_items.front()].cell; // SILIMATE: Improve the naming
 
 		for (auto &op : plan.ops) {
 			int width = plan.raw_width.at(op.res);
 			SigSpec a = shl(nodes.at(op.u), op.su, width, group.is_signed);
 			SigSpec b = shl(nodes.at(op.v), op.sv, width, group.is_signed);
-			SigSpec y = module->addWire(NEW_ID, width);
+			SigSpec y = module->addWire(NEW_ID2_SUFFIX("y"), width); // SILIMATE: Improve the naming
 			if (!op.sub)
-				module->addAdd(NEW_ID, a, b, y, group.is_signed);
+				module->addAdd(NEW_ID2_SUFFIX("add"), a, b, y, group.is_signed); // SILIMATE: Improve the naming
 			else if (!op.swapped)
-				module->addSub(NEW_ID, a, b, y, group.is_signed);
+				module->addSub(NEW_ID2_SUFFIX("sub"), a, b, y, group.is_signed); // SILIMATE: Improve the naming
 			else
-				module->addSub(NEW_ID, b, a, y, group.is_signed);
+				module->addSub(NEW_ID2_SUFFIX("sub"), b, a, y, group.is_signed); // SILIMATE: Improve the naming
 
 			SigSpec normalized = y;
 			if (op.norm > 0)
@@ -607,8 +608,8 @@ struct McmWorker {
 			SigSpec output = item.cell->getPort(ID::Y);
 			SigSpec value = shl(nodes.at(odd), shift, GetSize(output), group.is_signed);
 			if (coefficient < 0) {
-				SigSpec negated = module->addWire(NEW_ID, GetSize(output));
-				module->addNeg(NEW_ID, value, negated, group.is_signed);
+				SigSpec negated = module->addWire(module->uniquify(item.cell->name.str() + "_neg_y"), GetSize(output)); // SILIMATE: Improve the naming
+				module->addNeg(module->uniquify(item.cell->name.str() + "_neg"), value, negated, group.is_signed); // SILIMATE: Improve the naming
 				value = negated;
 				n_adders++;
 			}

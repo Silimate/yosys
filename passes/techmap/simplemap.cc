@@ -471,12 +471,12 @@ void simplemap_pmux(RTLIL::Module *module, RTLIL::Cell *cell)
 
 		// Implement: B_AND_BITS = B_AND_S[WIDTH*j+i]
 		for (int j = 0; j < s_width; j++) {
-			RTLIL::Cell *and_gate = module->addCell(NEW_ID, ID($_AND_));
+			RTLIL::Cell *and_gate = module->addCell(NEW_ID2_SUFFIX("and"), ID($_AND_)); // SILIMATE: Improve the naming
 			transfer_src(and_gate, cell);
 			and_gate->setPort(ID::A, sig_b[j * width + i]);
 			and_gate->setPort(ID::B, sig_s[j]);
 
-			RTLIL::SigSpec and_y = module->addWire(NEW_ID, 1);
+			RTLIL::SigSpec and_y = module->addWire(NEW_ID2_SUFFIX("and_y"), 1); // SILIMATE: Improve the naming
 			and_gate->setPort(ID::Y, and_y);
 			b_and_bits.append(and_y);
 		}
@@ -485,7 +485,7 @@ void simplemap_pmux(RTLIL::Module *module, RTLIL::Cell *cell)
 		logic_reduce(module, b_and_bits, cell);
 
 		// Implement: Y[i] = |S ? Y_B[i] : A[i]
-		RTLIL::Cell *mux_gate = module->addCell(NEW_ID, ID($_MUX_));
+		RTLIL::Cell *mux_gate = module->addCell(NEW_ID2, ID($_MUX_)); // SILIMATE: Improve the naming
 		transfer_src(mux_gate, cell);
 		mux_gate->setPort(ID::A, sig_a[i]);
 		mux_gate->setPort(ID::B, b_and_bits);

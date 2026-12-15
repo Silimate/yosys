@@ -74,7 +74,7 @@ struct BmuxmapPass : public Pass {
 				{
 					module->addEq(NEW_ID2_SUFFIX("eq"), sel, SigSpec(val, GetSize(sel)), new_s[val], false, cell->get_src_attribute()); // SILIMATE: Improve the naming
 				}
-				RTLIL::Cell *pmux = module->addPmux(NEW_ID, new_a, data, new_s, new_data);
+				RTLIL::Cell *pmux = module->addPmux(NEW_ID2, new_a, data, new_s, new_data); // SILIMATE: Improve the naming
 				pmux->add_strpool_attribute(ID::src, cell->get_strpool_attribute(ID::src));
 				data = new_data;
 				module->swap_names(cell, pmux);  // SILIMATE: Improve the naming
