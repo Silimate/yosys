@@ -41,6 +41,8 @@ struct ArithTreeOptions {
 	bool fma_chains = false;
 	// Chain each $neg as the difference 0 - A
 	bool neg_links = false;
+	// Sum signed operands' sign extensions as one constant row
+	bool sext_const = false;
 };
 
 // -neg-links: a negation is a difference from zero, which the chain rules already cover
@@ -1243,15 +1245,23 @@ struct ArithTreeWorker {
 	}
 
 	// Two's complement of an operand at column k is ~value plus 2**k, so the
-	// correction row is the sum of those bits rather than a count of negated operands
-	static SigSpec neg_correction(const std::vector<int> &offsets, int width)
+	// correction row is the sum of those bits rather than a count of negated operands.
+	// -sext-const subtracts 2**k for each sign bit at column k as well.
+	static SigSpec correction(const std::vector<int> &plus, const std::vector<int> &minus, int width)
 	{
 		std::vector<State> bits(width, State::S0);
-		for (int offset : offsets)
+		for (int offset : plus)
 			for (int i = offset; i < width; i++) {
 				bool carry = (bits[i] == State::S1);
 				bits[i] = carry ? State::S0 : State::S1;
 				if (!carry)
+					break;
+			}
+		for (int offset : minus)
+			for (int i = offset; i < width; i++) {
+				bool borrow = (bits[i] == State::S0);
+				bits[i] = borrow ? State::S1 : State::S0;
+				if (!borrow)
 					break;
 			}
 		return SigSpec(Const(bits));
@@ -1271,12 +1281,37 @@ struct ArithTreeWorker {
 		std::vector<Row> rows;
 		IdString cell_name = cell->name;
 
+		// -sext-const: a signed w-bit x is x with its MSB inverted, read unsigned, less
+		// 2**(w-1). Those constants share the correction row instead of each operand
+		// copying its sign bit up every column, which pays once two would extend or a
+		// correction row is due anyway.
+		auto extends = [&](const Operand &op) {
+			return GetSize(op.factor_b) == 0 && op.is_signed && GetSize(op.sig) > 0 && GetSize(op.sig) < width - op.offset;
+		};
+		int extending = opt.sext_const ? std::count_if(operands.begin(), operands.end(), extends) : 0;
+		bool sext_const = extending >= (neg_offsets.empty() ? 2 : 1);
+		std::vector<int> sign_offsets;
+
 		for (auto &op : operands) {
 			// Columns the operand can still reach; one based at or above the result
 			// MSB contributes nothing, and its negation correction cancels too
 			int body = width - op.offset;
 			if (body <= 0)
 				continue;
+
+			if (sext_const && extends(op)) {
+				// ~sext(x) is sext(~x), so a negated operand inverts all but the MSB
+				int w = GetSize(op.sig);
+				SigSpec low = op.sig.extract(0, w - 1), msb = op.sig.extract(w - 1);
+				if (op.negate && w > 1)
+					low = module->Not(NEW_ID2_SUFFIX("not"), low); // SILIMATE: Improve the naming
+				else if (!op.negate)
+					msb = module->Not(NEW_ID2_SUFFIX("not"), msb); // SILIMATE: Improve the naming
+				low.append(msb);
+				pool.push_back({scale(low, op.offset), arrival(op.sig) + 1});
+				sign_offsets.push_back(op.offset + w - 1);
+				continue;
+			}
 
 			if (GetSize(op.factor_b) == 0) {
 				// Additive operand
@@ -1347,8 +1382,8 @@ struct ArithTreeWorker {
 		for (auto &line : lines)
 			pool.push_back({SigSpec(line.bits), line.last});
 
-		if (!neg_offsets.empty())
-			pool.push_back({neg_correction(neg_offsets, width), 0});
+		if (!neg_offsets.empty() || !sign_offsets.empty())
+			pool.push_back({correction(neg_offsets, sign_offsets, width), 0});
 
 		rebase_depths(pool);
 		return pool;
@@ -1696,6 +1731,13 @@ struct ArithTreePass : public Pass {
 		log("        the same digits written as subtractions do. A $neg that joins no\n");
 		log("        tree stays a $neg.\n");
 		log("\n");
+		log("    -sext-const\n");
+		log("        Add a signed operand narrower than the sum as its bits with the MSB\n");
+		log("        inverted, and fold the -2**(MSB column) that leaves into the constant\n");
+		log("        correction row, instead of copying its sign bit into every column\n");
+		log("        above. Applies when at least two operands would sign-extend, or one\n");
+		log("        would and the tree already has a correction row.\n");
+		log("\n");
 		log("    -cell-fa\n");
 		log("        Schedule the tree at the depths of a cell library's full adder,\n");
 		log("        whose carry is one gate from any input and whose sum is two gates\n");
@@ -1773,6 +1815,10 @@ struct ArithTreePass : public Pass {
 			}
 			if (arg == "-neg-links") {
 				opt.neg_links = true;
+				continue;
+			}
+			if (arg == "-sext-const") {
+				opt.sext_const = true;
 				continue;
 			}
 			if (arg == "-min-width" && argidx + 1 < args.size()) {

@@ -1,0 +1,90 @@
+# Signed digits of a constant product summed into a wide result: with -sext-const
+# each shifted term keeps its own width and the sign extensions become one constant row
+read_verilog <<EOT
+module csd_sext(input signed [17:0] x, input signed [39:0] c, output signed [39:0] y);
+	wire signed [39:0] e = x;
+	assign y = (e <<< 13) - (e <<< 9) + (e <<< 4) - e + (e <<< 2) + c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+opt_expr
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links -sext-const
+design -load postopt
+select -assert-none t:$sub
+select -assert-min 1 t:$fa
+select -assert-none t:$fa r:WIDTH>=30 %i
+design -reset
+
+# Same shape without the flag: the low terms' sign bits fill full-width rows
+read_verilog <<EOT
+module csd_sext_off(input signed [17:0] x, input signed [39:0] c, output signed [39:0] y);
+	wire signed [39:0] e = x;
+	assign y = (e <<< 13) - (e <<< 9) + (e <<< 4) - e + (e <<< 2) + c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+opt_expr
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -load postopt
+select -assert-min 1 t:$fa r:WIDTH>=30 %i
+design -reset
+
+# Signed operands of mixed widths, one of them a single bit
+read_verilog <<EOT
+module mixed(input signed [7:0] a, input signed [4:0] b, input signed [0:0] s, input signed [11:0] c,
+             output signed [15:0] y);
+	assign y = a + b + s + c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -sext-const
+design -load postopt
+select -assert-min 1 t:$fa
+design -reset
+
+# Negated narrow signed operands, a single bit among them
+read_verilog <<EOT
+module negated(input signed [7:0] a, input signed [4:0] b, input signed [0:0] s, input signed [11:0] c,
+               output signed [15:0] y);
+	assign y = c - a - b - s;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -sext-const
+design -load postopt
+select -assert-none t:$sub
+design -reset
+
+# A lone extending operand with no correction row keeps its sign extension
+read_verilog <<EOT
+module lone(input signed [7:0] a, input signed [15:0] b, c, output signed [15:0] y);
+	assign y = a + b + c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -sext-const
+design -load postopt
+select -assert-none t:$not
+design -reset
+
+# The same operands through $macc
+read_verilog <<EOT
+module macc_sext(input signed [7:0] a, input signed [4:0] b, input signed [11:0] c, output signed [15:0] y);
+	assign y = a - b + c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+alumacc
+equiv_opt -assert arith_tree -sext-const
+design -load postopt
+select -assert-none t:$macc t:$macc_v2 %u
