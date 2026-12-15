@@ -15,6 +15,11 @@ logger -check-expected
 select -assert-count 2 top/a:rtl_bind=i0/8*
 select -assert-count 1 top/a:rtl_bind=i0_x/4*
 select -assert-count 2 producer*/a:rtl_bind=m/8*
+# `?` stands in for the `=`, the `;` and the space, which a select pattern cannot spell
+# bus is listed next to i0 though its flattened members bus_a and bus_b_c are not registers
+select -assert-mod-count 1 A:rtl_bind_members=bus?.a:4:p3:0?.b_c:4:p3:0?i0?.a:4:p3:0?.b_c:4:p3:0
+# bus_x and i0_x are variables of their own, not members of bus or i0
+select -assert-mod-count 1 A:rtl_bind_dims=bus_x?p3:0?i0_x?p3:0?x?p3:0?y?p3:0
 log -pop
 
 log -header "Block separator \".\": the same stamps"
@@ -30,6 +35,8 @@ logger -check-expected
 select -assert-count 2 top/a:rtl_bind=i0/8*
 select -assert-count 1 top/a:rtl_bind=i0_x/4*
 select -assert-count 2 producer*/a:rtl_bind=m/8*
+select -assert-mod-count 1 A:rtl_bind_members=bus?.a:4:p3:0?.b_c:4:p3:0?i0?.a:4:p3:0?.b_c:4:p3:0
+select -assert-mod-count 1 A:rtl_bind_dims=bus_x?p3:0?i0_x?p3:0?x?p3:0?y?p3:0
 log -pop
 
 log -header "Modport separator \"__\": port members are named m__a, m__b_c"
