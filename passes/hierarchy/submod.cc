@@ -235,10 +235,10 @@ struct SubmodWorker
 							auto &b = old_sig[i];
 							// Prevents "ERROR: Mismatch in directionality ..." when flattening
 							if (!b.wire)
-								b = module->addWire(module->uniquify(new_cell->name.str() + "_unconn")); // SILIMATE: Improve the naming
+								b = module->addWire(module->uniquify("$" + new_cell->name.str().substr(1) + "_unconn")); // SILIMATE: Improve the naming
 							// Prevents "Warning: multiple conflicting drivers ..."
 							else if (!it.second.is_int_driven[i])
-								b = module->addWire(module->uniquify(new_cell->name.str() + "_unconn")); // SILIMATE: Improve the naming
+								b = module->addWire(module->uniquify("$" + new_cell->name.str().substr(1) + "_unconn")); // SILIMATE: Improve the naming
 						}
 					new_cell->setPort(new_wire->name, old_sig);
 				}

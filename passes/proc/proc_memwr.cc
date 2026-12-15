@@ -42,7 +42,7 @@ void proc_memwr(RTLIL::Module *mod, RTLIL::Process *proc, dict<IdString, int> &n
 					priority_mask.set(prev_port_ids[i], State::S1);
 			prev_port_ids.push_back(port_id);
 
-			RTLIL::Cell *cell = mod->addCell(mod->uniquify(memwr.memid.str() + "_memwr"), ID($memwr_v2)); // SILIMATE: Improve the naming
+			RTLIL::Cell *cell = mod->addCell(mod->uniquify("$" + memwr.memid.str().substr(1) + "_memwr"), ID($memwr_v2)); // SILIMATE: Improve the naming
 			cell->attributes = memwr.attributes;
 			cell->setParam(ID::MEMID, Const(memwr.memid.str()));
 			cell->setParam(ID::ABITS, GetSize(memwr.address));
