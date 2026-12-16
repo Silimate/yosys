@@ -127,9 +127,9 @@ design -reset
 
 # A product read bit-reversed is one piece per bit, none at its own column: it stays
 read_verilog <<EOT
-module reversed(input [5:0] a, input [9:0] z, output [9:0] y);
+module reversed(input [5:0] a, input [9:0] z, w, output [9:0] y);
 	wire [7:0] p = a * 8'd3;
-	assign y = {p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]} + z;
+	assign y = {p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]} + z + w;
 endmodule
 EOT
 hierarchy -auto-top
