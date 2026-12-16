@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   macos:
-    name: macOS arm64 wheel
+    name: macOS arm64 wheel # the retry job finds this job by name
     runs-on: macos-15
     env:
       PYOSYS_VERSION_OVERRIDE: ${{ inputs.version }}
