@@ -41,6 +41,7 @@ struct proc_dlatch_db_t
 	dict<SigBit, pair<Cell*, int>> mux_drivers;
 	dict<SigBit, int> sigusers;
 	pool<SigBit> active_bits;
+	IdString proc_name; // SILIMATE: Improve the naming
 
 	proc_dlatch_db_t(Module *module) : module(module), sigmap(module)
 	{
@@ -334,20 +335,20 @@ struct proc_dlatch_db_t
 			if (rule.match == State::S1)
 				and_bits.append(rule.signal);
 			else if (rule.match == State::S0)
-				and_bits.append(module->Not(NEW_ID, rule.signal, false, src));
+				and_bits.append(module->Not(module->uniquify(proc_name.str() + "_hold_not"), rule.signal, false, src)); // SILIMATE: Improve the naming
 			else
-				and_bits.append(module->Eq(NEW_ID, rule.signal, rule.match, false, src));
+				and_bits.append(module->Eq(module->uniquify(proc_name.str() + "_hold_eq"), rule.signal, rule.match, false, src)); // SILIMATE: Improve the naming
 		}
 
 		if (!rule.children.empty()) {
 			SigSpec or_bits;
 			for (int k : rule.children)
 				or_bits.append(make_hold(k, src));
-			and_bits.append(module->ReduceOr(NEW_ID, or_bits, false, src));
+			and_bits.append(module->ReduceOr(module->uniquify(proc_name.str() + "_hold_or"), or_bits, false, src)); // SILIMATE: Improve the naming
 		}
 
 		if (GetSize(and_bits) == 2)
-			and_bits = module->And(NEW_ID, and_bits[0], and_bits[1], false, src);
+			and_bits = module->And(module->uniquify(proc_name.str() + "_hold_and"), and_bits[0], and_bits[1], false, src); // SILIMATE: Improve the naming
 		log_assert(GetSize(and_bits) == 1);
 
 		rules_sig[n] = and_bits[0];
@@ -440,6 +441,7 @@ void proc_dlatch(proc_dlatch_db_t &db, RTLIL::Process *proc, LatchPolicy policy)
 	dict<SigBit, SigBit> latches_out_in;
 	dict<SigBit, int> latches_hold, latches_rst, latches_set;
 	std::string src = proc->get_src_attribute();
+	db.proc_name = proc->name; // SILIMATE: Improve the naming
 
 	for (auto sr : proc->syncs)
 	{
@@ -546,17 +548,17 @@ void proc_dlatch(proc_dlatch_db_t &db, RTLIL::Process *proc, LatchPolicy policy)
 			SigSpec lhs = latches_bits.first.extract(offset, width);
 			SigSpec rhs = latches_bits.second.extract(offset, width);
 
-			SigBit en = db.module->Not(NEW_ID, db.make_hold(n, src));
+			SigBit en = db.module->Not(db.module->uniquify(proc->name.str() + "_en_not"), db.make_hold(n, src)); // SILIMATE: Improve the naming
 			bool has_rst = (nrst != db.false_node);
 			bool has_set = (nset != db.false_node);
 
 			Cell *cell;
 			if (has_rst)
-				cell = db.module->addAdlatch(NEW_ID, en, db.make_hold(nrst, src), rhs, lhs, RTLIL::Const(State::S0, width));
+				cell = db.module->addAdlatch(db.module->uniquify(proc->name.str() + "_dlatch"), en, db.make_hold(nrst, src), rhs, lhs, RTLIL::Const(State::S0, width)); // SILIMATE: Improve the naming
 			else if (has_set)
-				cell = db.module->addAdlatch(NEW_ID, en, db.make_hold(nset, src), rhs, lhs, RTLIL::Const(State::S1, width));
+				cell = db.module->addAdlatch(db.module->uniquify(proc->name.str() + "_dlatch"), en, db.make_hold(nset, src), rhs, lhs, RTLIL::Const(State::S1, width)); // SILIMATE: Improve the naming
 			else
-				cell = db.module->addDlatch(NEW_ID, en, rhs, lhs);
+				cell = db.module->addDlatch(db.module->uniquify(proc->name.str() + "_dlatch"), en, rhs, lhs); // SILIMATE: Improve the naming
 			cell->set_src_attribute(src);
 			if (proc->get_bool_attribute(ID::always_latch))
 				cell->set_bool_attribute(ID::always_latch);

@@ -192,7 +192,7 @@ static void rejoin_stripped_lsbs(Module *module, bool signed_links)
 
 			// Adding zeros below the other operand passes the child's low bits through the parent's sum
 			IdString other = port == ID::A ? ID::B : ID::A;
-			Wire *wire = module->addWire(NEW_ID, k);
+			Wire *wire = module->addWire(module->uniquify(child->name.str() + "_low"), k); // SILIMATE: Improve the naming
 			child->setPort(ID::Y, {y.extract_end(k), wire});
 			parent->setPort(port, {parent->getPort(port), wire});
 			parent->setPort(other, {parent->getPort(other), SigSpec(State::S0, k)});

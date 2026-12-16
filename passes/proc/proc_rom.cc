@@ -31,6 +31,7 @@ struct RomWorker
 {
 	RTLIL::Module *module;
 	SigMap sigmap;
+	IdString proc_name; // SILIMATE: Improve the naming
 
 	int count = 0;
 
@@ -151,8 +152,8 @@ struct RomWorker
 		}
 
 		// Ok, let's do it.
-		SigSpec rdata = module->addWire(NEW_ID, GetSize(lhs));
-		Mem mem(module, NEW_ID, GetSize(lhs), 0, 1 << abits);
+		SigSpec rdata = module->addWire(module->uniquify(proc_name.str() + "_rom_rdata"), GetSize(lhs)); // SILIMATE: Improve the naming
+		Mem mem(module, module->uniquify(proc_name.str() + "_rom"), GetSize(lhs), 0, 1 << abits); // SILIMATE: Improve the naming
 		mem.attributes = sw->attributes;
 
 		Const::Builder builder(mem.size * GetSize(lhs));
@@ -221,6 +222,7 @@ struct RomWorker
 
 	void do_process(RTLIL::Process *pr)
 	{
+		proc_name = pr->name; // SILIMATE: Improve the naming
 		do_case(&pr->root_case);
 	}
 };

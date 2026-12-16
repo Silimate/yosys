@@ -1740,10 +1740,10 @@ skip_identity:
 					cell->type = ID($mul);
 					cell->setPort(ID::A, Const(bit_idx, cell->parameters[ID::A_WIDTH].as_int()));
 
-					SigSpec y_wire = module->addWire(NEW_ID, y_size);
+					SigSpec y_wire = module->addWire(NEW_ID2_SUFFIX("mul_y"), y_size); // SILIMATE: Improve the naming
 					cell->setPort(ID::Y, y_wire);
 
-					module->addShl(NEW_ID, Const(State::S1, 1), y_wire, sig_y);
+					module->addShl(NEW_ID2_SUFFIX("shl"), Const(State::S1, 1), y_wire, sig_y); // SILIMATE: Improve the naming
 				}
 				did_something = true;
 				goto next_cell;
@@ -2067,7 +2067,7 @@ skip_alu_split:
 
 					if (b_fits)
 					{
-						RTLIL::SigSpec sig_y = module->Not(NEW_ID, sig_b.extract(0, k));
+						RTLIL::SigSpec sig_y = module->Not(NEW_ID2_SUFFIX("not"), sig_b.extract(0, k)); // SILIMATE: Improve the naming
 						if (y_width > k)
 							sig_y.append(RTLIL::SigSpec(State::S0, y_width - k));
 

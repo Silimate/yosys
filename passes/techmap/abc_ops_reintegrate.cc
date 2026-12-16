@@ -359,7 +359,7 @@ void reintegrate(RTLIL::Module *module, bool dff_mode, bool stdcell_mode, std::s
 				bit_drivers[y_bit].insert(mapped_cell->name);
 
 			if (!a_bit.wire) {
-				mapped_cell->setPort(ID::Y, module->addWire(NEW_ID));
+				mapped_cell->setPort(ID::Y, module->addWire(module->uniquify(remap_name(mapped_cell->name) + "_y"))); // SILIMATE: Improve the naming
 				RTLIL::Wire *wire = module->wire(remap_name(y_bit.wire->name));
 				log_assert(wire);
 				module->connect(RTLIL::SigBit(wire, y_bit.offset), State::S1);
@@ -691,7 +691,7 @@ clone_lut:
 			if (b == RTLIL::State::S0) b = RTLIL::State::S1;
 			else if (b == RTLIL::State::S1) b = RTLIL::State::S0;
 		}
-		auto cell = module->addLut(NEW_ID,
+		auto cell = module->addLut(module->uniquify(remap_name(stringf("$lut%s", not_cell->name))), // SILIMATE: Improve the naming
 				driver_lut->getPort(ID::A),
 				y_bit,
 				driver_mask);

@@ -275,7 +275,7 @@ struct FlattenWorker
 					module->connect(skip_conn);
 
 				if (!barrier_conn.first.empty()) {
-					module->addBarrier(NEW_ID, barrier_conn.second, barrier_conn.first);
+					module->addBarrier(NEW_ID2_SUFFIX("barrier"), barrier_conn.second, barrier_conn.first); // SILIMATE: Improve the naming
 					added_barriers = true;
 				}
 			} else {
@@ -291,7 +291,7 @@ struct FlattenWorker
 		if (create_scopeinfo && cell_name.isPublic())
 		{
 			// The $scopeinfo's name will be changed below after removing the flattened cell
-			scopeinfo = module->addCell(NEW_ID, ID($scopeinfo));
+			scopeinfo = module->addCell(NEW_ID2_SUFFIX("scopeinfo"), ID($scopeinfo)); // SILIMATE: Improve the naming
 			scopeinfo->setParam(ID::TYPE, RTLIL::Const("module"));
 
 			for (auto const &attr : cell->attributes)

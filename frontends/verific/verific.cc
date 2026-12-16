@@ -2087,8 +2087,9 @@ void VerificImporter::merge_past_ffs_clock(pool<RTLIL::Cell*> &candidates, SigBi
 			if (chunk.wire == nullptr || GetSize(sig_d) == 1)
 				continue;
 
-			SigSpec sig_q = module->addWire(NEW_ID, GetSize(sig_d));
-			RTLIL::Cell *new_ff = module->addDff(NEW_ID, clock, sig_d, sig_q, clock_pol);
+			RTLIL::Cell *cell = *dbits_db.at(sig_d[0]).begin(); // SILIMATE: Improve the naming
+			SigSpec sig_q = module->addWire(NEW_ID2_SUFFIX("q"), GetSize(sig_d)); // SILIMATE: Improve the naming
+			RTLIL::Cell *new_ff = module->addDff(NEW_ID2, clock, sig_d, sig_q, clock_pol); // SILIMATE: Improve the naming
 
 			if (verific_verbose)
 				log("  merging single-bit past_ffs into new %d-bit ff %s.\n", GetSize(sig_d), new_ff);
