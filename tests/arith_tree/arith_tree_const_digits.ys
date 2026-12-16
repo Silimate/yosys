@@ -125,6 +125,20 @@ design -load postopt
 select -assert-none t:$mul
 design -reset
 
+# A product read bit-reversed is one piece per bit, none at its own column: it stays
+read_verilog <<EOT
+module reversed(input [5:0] a, input [9:0] z, output [9:0] y);
+	wire [7:0] p = a * 8'd3;
+	assign y = {p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]} + z;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -bit-offsets -const-digits
+design -load postopt
+select -assert-count 1 t:$mul
+design -reset
+
 # Pieces at columns that do not rejoin into one product stay a multiply
 read_verilog <<EOT
 module pieces_apart(input signed [4:0] a, b, input [11:0] z, output [11:0] y);

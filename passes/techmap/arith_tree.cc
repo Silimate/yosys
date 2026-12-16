@@ -1146,6 +1146,19 @@ struct ArithTreeWorker {
 		// edges, and the pieces of each product the cuts give
 		std::vector<std::pair<Operand, std::vector<std::pair<Operand, Cell *>>>> cut_runs;
 		dict<Cell *, std::vector<Operand>> const_pieces;
+		// Each product's output and its bits' positions, mapped once: a run can read a wide
+		// product in as many pieces as it has bits
+		dict<Cell *, std::pair<SigSpec, dict<SigBit, int>>> products;
+		auto product = [&](Cell *mul) -> const std::pair<SigSpec, dict<SigBit, int>> & {
+			auto it = products.find(mul);
+			if (it != products.end())
+				return it->second;
+			auto &entry = products[mul];
+			entry.first = sigmap(mul->getPort(ID::Y));
+			for (int i = GetSize(entry.first) - 1; i >= 0; i--)
+				entry.second[entry.first[i]] = i;
+			return entry;
+		};
 		auto keep = [&](const Operand &op) {
 			const SigSpec &sig = op.sig;
 			bool is_signed = op.is_signed, neg = op.negate;
@@ -1162,10 +1175,8 @@ struct ArithTreeWorker {
 						i++;
 						continue;
 					}
-					SigSpec y = sigmap(mul->getPort(ID::Y));
-					int k = 0;
-					while (y[k] != sig[i])
-						k++;
+					const SigSpec &y = product(mul).first;
+					int k = product(mul).second.at(sig[i]);
 					int j = i + 1;
 					while (j < GetSize(sig) && k + j - i < GetSize(y) && sig[j] == y[k + j - i])
 						j++;
@@ -1209,10 +1220,8 @@ struct ArithTreeWorker {
 						Cell *mul = const_mul(sig[i]);
 						int j = i + 1;
 						if (mul) {
-							SigSpec y = sigmap(mul->getPort(ID::Y));
-							int k = 0;
-							while (y[k] != sig[i])
-								k++;
+							const SigSpec &y = product(mul).first;
+							int k = product(mul).second.at(sig[i]);
 							while (j < GetSize(sig) && k + j - i < GetSize(y) && sig[j] == y[k + j - i])
 								j++;
 							while (j < GetSize(sig) && sig[j] == sig[j - 1])
@@ -1272,13 +1281,10 @@ struct ArithTreeWorker {
 		// run left with no product expanded stays whole.
 		pool<Cell *> expanded;
 		for (auto &[mul, ps] : const_pieces) {
-			SigSpec y = sigmap(mul->getPort(ID::Y)), whole;
-			auto at = [&](const Operand &op) {
-				int k = 0;
-				while (k < GetSize(y) && y[k] != op.sig[0])
-					k++;
-				return k;
-			};
+			const SigSpec &y = product(mul).first;
+			const dict<SigBit, int> &pos = product(mul).second;
+			SigSpec whole;
+			auto at = [&](const Operand &op) { return pos.at(op.sig[0]); };
 			std::sort(ps.begin(), ps.end(), [&](const Operand &l, const Operand &r) { return at(l) < at(r); });
 			bool ok = true;
 			for (int i = 0; ok && i < GetSize(ps); i++) {
