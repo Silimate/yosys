@@ -1,0 +1,169 @@
+# Signed products by constants summed into one result: each product becomes its
+# constant's signed digits in the sum's tree, so no multiplier is left
+read_verilog <<EOT
+module fir(input signed [4:0] a, b, c, input signed [11:0] z, output signed [11:0] y);
+	wire signed [9:0] pa = $signed(5'sd11) * a;
+	wire signed [9:0] pb = $signed(-5'sd13) * b;
+	wire signed [9:0] pc = c * $signed(5'sd8);
+	assign y = pa + pb - pc + z;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+opt_expr
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -signed-links -const-digits
+design -load postopt
+select -assert-none t:$mul
+select -assert-min 1 t:$fa
+design -reset
+
+# Unsigned products, and one subtracted
+read_verilog <<EOT
+module unsigned_sum(input [3:0] a, b, c, input [9:0] z, output [9:0] y);
+	assign y = 13 * a + 11 * b + z - 7 * c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+opt_expr
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -const-digits
+design -load postopt
+select -assert-none t:$mul
+design -reset
+
+# A product truncated to the sum's own width still expands: the sum drops the rest anyway
+read_verilog <<EOT
+module truncated(input [5:0] a, b, input [7:0] z, output [7:0] y);
+	wire [7:0] pa = a * 8'd107;
+	wire [7:0] pb = b * 8'd91;
+	assign y = pa + pb + z;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -const-digits
+design -load postopt
+select -assert-none t:$mul
+design -reset
+
+# A product read as its low bits and copies of the top one, as opt_balance_tree leaves a
+# signed sum, expands when the other factor's range proves those bits hold x * c
+read_verilog <<EOT
+module copies(input signed [4:0] a, b, input [9:0] z, output [9:0] y);
+	wire signed [9:0] pa = $signed(5'sd5) * a;
+	wire signed [9:0] pb = $signed(-5'sd3) * b;
+	assign y = {{2{pa[7]}}, pa[7:0]} + {{2{pb[7]}}, pb[7:0]} + z;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -bit-offsets -const-digits
+design -load postopt
+select -assert-none t:$mul
+design -reset
+
+# Too few bits for 5 * a, so the product stays
+read_verilog <<EOT
+module copies_short(input signed [4:0] a, b, input [9:0] z, output [9:0] y);
+	wire signed [9:0] pa = $signed(5'sd5) * a;
+	assign y = {{3{pa[6]}}, pa[6:0]} + b + z;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -bit-offsets -const-digits
+design -load postopt
+select -assert-count 1 t:$mul
+design -reset
+
+# A balanced tree passes a product's low bits up a level: the pieces rejoin and expand
+read_verilog <<EOT
+module pieces(input signed [4:0] a, b, input [11:0] z, output [11:0] y);
+	wire signed [9:0] pa = $signed(5'sd5) * a;
+	wire signed [9:0] pb = $signed(-5'sd3) * b;
+	wire [9:0] s = {{2{pa[9]}}, pa[9:2]} + pb;
+	assign y = {s, pa[1:0]} + z;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -bit-offsets -const-digits
+design -load postopt
+select -assert-none t:$mul
+design -reset
+
+# One port reading a product's low bits and then another product: cut apart, both expand
+read_verilog <<EOT
+module adjacent(input signed [4:0] a, b, input [9:0] z, output [11:0] y);
+	wire signed [9:0] pa = $signed(5'sd5) * a;
+	wire signed [9:0] pb = $signed(-5'sd3) * b;
+	wire [9:0] s = {{2{pa[9]}}, pa[9:2]} + z;
+	assign y = {s, 2'b00} + {pb, pa[1:0]};
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -bit-offsets -const-digits
+design -load postopt
+select -assert-none t:$mul
+design -reset
+
+# Pieces at columns that do not rejoin into one product stay a multiply
+read_verilog <<EOT
+module pieces_apart(input signed [4:0] a, b, input [11:0] z, output [11:0] y);
+	wire signed [9:0] pa = $signed(5'sd5) * a;
+	wire signed [9:0] pb = $signed(-5'sd3) * b;
+	wire [8:0] s = {{1{pa[9]}}, pa[9:2]} + pb[9:1];
+	assign y = {s, pa[1:0], 1'b0} + z;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -bit-offsets -const-digits
+design -load postopt
+select -assert-count 1 t:$mul
+design -reset
+
+# A truncated product read into a wider sum is not x * c there, so it stays a multiply
+read_verilog <<EOT
+module narrow(input [7:0] a, b, c, output [15:0] y);
+	wire [9:0] p = a * 10'd27;
+	assign y = p + b + c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -const-digits
+design -load postopt
+select -assert-count 1 t:$mul
+design -reset
+
+# A product with another reader stays, rather than being built twice
+read_verilog <<EOT
+module shared(input [7:0] a, b, c, output [17:0] y, output [15:0] p);
+	assign p = a * 8'd113;
+	assign y = p + b + c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -const-digits
+design -load postopt
+select -assert-count 1 t:$mul
+design -reset
+
+# Without the flag the multiply stays
+read_verilog <<EOT
+module off(input signed [11:0] a, b, input signed [27:0] z, output signed [27:0] y);
+	assign y = $signed(12'sd1371) * a + $signed(-12'sd813) * b + z;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -bit-offsets -signed-links
+design -load postopt
+select -assert-count 2 t:$mul
