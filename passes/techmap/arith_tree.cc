@@ -1289,7 +1289,11 @@ struct ArithTreeWorker {
 			return GetSize(op.factor_b) == 0 && op.is_signed && GetSize(op.sig) > 0 && GetSize(op.sig) < width - op.offset;
 		};
 		int extending = opt.sext_const ? std::count_if(operands.begin(), operands.end(), extends) : 0;
-		bool sext_const = extending >= (neg_offsets.empty() ? 2 : 1);
+		// A negated product adds its correction below, so it counts as one already due
+		bool corrected = !neg_offsets.empty() || std::any_of(operands.begin(), operands.end(), [&](const Operand &op) {
+					 return GetSize(op.factor_b) && op.negate && op.offset < width;
+				 });
+		bool sext_const = extending >= (corrected ? 1 : 2);
 		std::vector<int> sign_offsets;
 
 		for (auto &op : operands) {

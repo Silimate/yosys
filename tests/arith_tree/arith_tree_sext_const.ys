@@ -88,3 +88,18 @@ alumacc
 equiv_opt -assert arith_tree -sext-const
 design -load postopt
 select -assert-none t:$macc t:$macc_v2 %u
+design -reset
+
+# A negated product brings a correction row, so a lone narrow addend folds its sign into it
+read_verilog <<EOT
+module macc_neg(input signed [3:0] a, b, input signed [5:0] c, output signed [15:0] y);
+	assign y = c - a * b;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+alumacc
+equiv_opt -assert arith_tree -sext-const
+design -load postopt
+select -assert-count 1 t:$not r:A_WIDTH=1 %i
+design -reset
