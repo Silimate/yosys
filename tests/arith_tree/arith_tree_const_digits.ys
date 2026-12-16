@@ -66,6 +66,19 @@ design -load postopt
 select -assert-none t:$mul
 design -reset
 
+# A constant too wide to take as digits leaves the product to -fma-chains, which expands it
+read_verilog <<EOT
+module fma(input [3:0] a, input [67:0] z, w, output [67:0] y);
+	assign y = 64'hd5a3_9e17_c4b2_8f61 * a + z + w;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -bit-offsets -fma-chains -const-digits
+design -load postopt
+select -assert-none t:$mul
+design -reset
+
 # Too few bits for 5 * a, so the product stays
 read_verilog <<EOT
 module copies_short(input signed [4:0] a, b, input [9:0] z, output [9:0] y);

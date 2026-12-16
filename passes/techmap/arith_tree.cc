@@ -1061,7 +1061,7 @@ struct ArithTreeWorker {
 		return mul->getPort(ID::A).is_fully_const() || mul->getPort(ID::B).is_fully_const() ? mul : nullptr;
 	}
 
-	// -const-digits: x * c read by one chain cell alone becomes one copy of x per nonzero
+	// -const-digits: x * c read only within the chain becomes one copy of x per nonzero
 	// digit of c's non-adjacent form, at that digit's column and negated for a -1. The read
 	// is the product's low bits, then copies of the top one; unless they reach the top of the
 	// `width`-bit sum, x's range must prove they hold x * c exactly.
