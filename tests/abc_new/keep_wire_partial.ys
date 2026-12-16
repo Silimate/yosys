@@ -1,0 +1,32 @@
+# A (* keep *) wire driven partly by flops and partly by logic. The flop
+# outputs take their names from the wire, so write_xaiger2 keeps its buffer,
+# and the mapping drives the logic bits of the wire again (keepwire). The
+# buffer must let go of those bits: tied to x as well, they would have two
+# drivers, and opt_clean would resolve the conflict with the constant.
+read_verilog <<EOT
+module top(input clk, input [3:0] a, b, output [3:0] y, output reg [1:0] r);
+	(* keep *) reg [3:0] w;
+	always @(posedge clk) w[3:2] <= a[3:2];
+	always @* w[1:0] = a[1:0] ^ b[1:0];
+	always @(posedge clk) r <= w[1:0];
+	assign y = ~w;
+endmodule
+EOT
+
+hierarchy -top top
+proc
+opt_clean
+techmap
+opt_clean
+design -save gold
+abc9 -lut 4
+logger -werror "Driver-driver conflict"
+opt_clean
+select -assert-count 1 w:w a:keep %i
+check -assert
+design -stash gate
+design -copy-from gold -as gold top
+design -copy-from gate -as gate top
+miter -equiv -flatten -make_assert gold gate miter
+hierarchy -top miter
+sat -verify -prove-asserts -set-init-zero -seq 4 miter
