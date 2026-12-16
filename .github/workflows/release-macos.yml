@@ -89,6 +89,7 @@ jobs:
     if: ${{ !cancelled() && needs.macos.result == 'cancelled' && inputs.attempt < 8 }}
     runs-on: ubuntu-latest
     permissions:
+      contents: read # gh workflow run reads the workflow's inputs
       actions: write # reads this run's jobs and starts this workflow again
     steps:
       - env:
@@ -104,9 +105,22 @@ jobs:
             echo "The build ran on $runner before it was cancelled; not retrying"
             exit 0
           fi
-          latest=$(GH_TOKEN=$WHEELS_TOKEN gh release view latest -R silimate/yosys-wheels --json assets --jq '.assets[].name')
-          if ! grep -qF -- "-$VERSION-" <<< "$latest"; then
-            echo "A newer version has been released since $VERSION; not retrying"
+          # The version and commit latest holds, which moves on with every Linux release
+          latest() {
+            GH_TOKEN=$WHEELS_TOKEN gh release view latest -R silimate/yosys-wheels --json assets,body \
+              --jq '([.assets[].name | capture("^silimate_pyosys-(?<v>[^-]+)-").v][0]) + " " + (.body | capture("/commit/(?<s>[0-9a-f]{40})").s)'
+          }
+          release=$(latest)
+          read -r latest_version latest_sha <<< "$release"
+          if [ "$latest_version" != "$VERSION" ]; then
+            echo "$latest_version has been released since $VERSION; its own build adds the wheel"
             exit 0
           fi
           gh workflow run release-macos.yml -R "$GITHUB_REPOSITORY" --ref main -f version="$VERSION" -f sha="$SHA" -f attempt=$((ATTEMPT + 1))
+          # A release between the check and this dispatch queued its own build, which this one has
+          # just replaced (one build waits at a time): queue the newer version again
+          release=$(latest)
+          read -r latest_version latest_sha <<< "$release"
+          if [ "$latest_version" != "$VERSION" ]; then
+            gh workflow run release-macos.yml -R "$GITHUB_REPOSITORY" --ref main -f version="$latest_version" -f sha="$latest_sha"
+          fi
