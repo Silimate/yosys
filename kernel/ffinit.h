@@ -50,7 +50,8 @@ struct FfInitVals
 			SigBit bit = wirebits[i];
 			State val = initval[i];
 
-			if (val != State::S0 && val != State::S1 && bit.wire != nullptr)
+			// SILIMATE: an x init is no init on a bit tied to a constant too, so it can't conflict
+			if (val != State::S0 && val != State::S1)
 				continue;
 
 			if (initbits.count(bit)) {
