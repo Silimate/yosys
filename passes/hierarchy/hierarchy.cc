@@ -1234,7 +1234,9 @@ struct HierarchyPass : public Pass {
 				pool<std::pair<IdString, IdString>> params_rename;
 				for (const auto &p : cell->parameters) {
 					int id;
-					if (read_id_num(p.first, &id)) {
+					// SILIMATE: a module may declare $1, $2, ... itself (an unknown module Verific
+					// imported names its ordered parameters so), and then they aren't positional
+					if (read_id_num(p.first, &id) && !cell_mod->avail_parameters.count(p.first)) {
 						if (id <= 0 || id > GetSize(cell_mod->avail_parameters)) {
 							log("  Failed to map positional parameter %d of cell %s.%s (%s).\n",
 									id, mod, cell, cell->type.unescape());

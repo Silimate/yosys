@@ -992,6 +992,13 @@ static const RTLIL::Const verific_const(const char* type_name, const char *value
 		return extract_verilog_const(value, allow_string, output_signed);
 }
 
+// SILIMATE: an unknown module's ordered parameters have no name, so number them $1, $2, ... as
+// read_verilog does
+static RTLIL::IdString verific_param_id(const char *name, int &ordered)
+{
+	return name ? RTLIL::escape_id(name) : RTLIL::IdString(stringf("$%d", ++ordered));
+}
+
 #ifdef YOSYSHQ_VERIFIC_API_VERSION
 static const std::string verific_unescape(const char *value)
 {
@@ -2298,6 +2305,12 @@ void VerificImporter::import_netlist(RTLIL::Design *design, Netlist *nl, std::ma
 				log("Merged %d new or wider port(s) of %s into blackbox module %s.\n", changed, nl->Owner()->Name(), log_id(box));
 				box->fixup_ports();
 			}
+			// and the parameters each set names
+			for (auto param : other->avail_parameters)
+				if (!box->avail_parameters.count(param)) {
+					box->avail_parameters(param);
+					box->parameter_default_values[param] = other->parameter_default_values.at(param);
+				}
 		}
 		return;
 	}
@@ -2333,11 +2346,13 @@ void VerificImporter::import_netlist(RTLIL::Design *design, Netlist *nl, std::ma
 	const char *param_value ;
 	MapIter mi;
 	Json::object type_params;
+	int ordered = 0;
 	FOREACH_PARAMETER_OF_NETLIST(nl, mi, param_name, param_value) {
-		module->avail_parameters(RTLIL::escape_id(param_name));
+		RTLIL::IdString param_id = verific_param_id(param_name, ordered);
+		module->avail_parameters(param_id);
 		const TypeRange *tr = nl->GetTypeRange(param_name) ;
 		const char* type_name = (tr) ? tr->GetTypeName() : nullptr;
-		module->parameter_default_values[RTLIL::escape_id(param_name)] = verific_const(type_name, param_value, nl);
+		module->parameter_default_values[param_id] = verific_const(type_name, param_value, nl);
 #ifdef VERIFIC_SYSTEMVERILOG_SUPPORT
 		// SILIMATE: a type parameter's value is its actual's text, which may not resolve where the
 		// module is, so the type it resolved to is written out too
@@ -3079,10 +3094,11 @@ void VerificImporter::import_netlist(RTLIL::Design *design, Netlist *nl, std::ma
 		const char *param_name ;
 		const char *param_value ;
 		if (is_blackbox(inst->View())) {
+			int inst_ordered = 0;
 			FOREACH_PARAMETER_OF_INST(inst, mi2, param_name, param_value) {
 				const TypeRange *tr = inst->View()->GetTypeRange(param_name) ;
 				const char* type_name = (tr) ? tr->GetTypeName() : nullptr;
-				cell->setParam(RTLIL::escape_id(param_name), verific_const(type_name, param_value, inst->View()));
+				cell->setParam(verific_param_id(param_name, inst_ordered), verific_const(type_name, param_value, inst->View()));
 			}
 		}
 
