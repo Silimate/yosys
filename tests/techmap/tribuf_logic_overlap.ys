@@ -1,0 +1,19 @@
+# An internal bus driven whole by one buffer and bit by bit by others: -logic
+# must select between them per bit, not tie each driver to the net
+read_verilog <<EOT
+module logic_overlap(input rd, input [2:0] in, input [3:0] d, output [3:0] q, output [3:0] want);
+wire [3:0] bus;
+assign bus = rd ? 4'bz : d;
+assign bus[3] = rd ? 1'b0 : 1'bz;
+assign bus[2] = rd ? in[2] : 1'bz;
+assign bus[1] = rd ? in[1] : 1'bz;
+assign bus[0] = rd ? in[0] : 1'bz;
+assign q = ~bus;
+assign want = rd ? ~{1'b0, in} : ~d;
+endmodule
+EOT
+proc
+tribuf -logic
+check -assert
+select -assert-none t:$tribuf
+sat -prove q want -verify
