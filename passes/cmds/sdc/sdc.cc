@@ -181,8 +181,16 @@ struct SdcObjects {
 			}
 			design_ports.push_back(std::make_pair(port.str().substr(1), wire));
 		}
+	}
+	// SILIMATE: list every object at every instance path only for the queries that match
+	// against the list; an exact query walks its own path instead (find_exact)
+	bool sniffed = false;
+	void sniff_design() {
+		if (sniffed)
+			return;
+		sniffed = true;
 		std::list<std::string> hierarchy{};
-		sniff_module(hierarchy, top);
+		sniff_module(hierarchy, design->top_module());
 	}
 	~SdcObjects() = default;
 
@@ -380,12 +388,18 @@ struct MatchConfig {
 		hier(hierarchical_flag ? FLAT : TREE) { }
 };
 
+// SILIMATE: where a pattern's bit index starts: its last '[', and only if the pattern ends in ']'.
+// gen[0].x[0] is bit 0 of gen[0].x, while gen[0].x and gen[0].u/y name whole objects
+static size_t bit_index_pos(const std::string& pat) {
+	return pat.empty() || pat.back() != ']' ? std::string::npos : pat.rfind('[');
+}
+
 static std::pair<bool, BitSelection> matches(std::string name, const std::string& pat, const MatchConfig& config) {
 	(void)config;
 	bool got_bit_index = false;;
 	int bit_idx;
 	std::string pat_base = pat;
-	size_t pos = pat.rfind('[');
+	size_t pos = bit_index_pos(pat); // SILIMATE: only a bracket that ends the pattern
 	if (pos != std::string::npos) {
 		got_bit_index = true;
 		pat_base = pat.substr(0, pos);
@@ -625,6 +639,71 @@ find_matching(U objects, const MatchConfig& config, const std::vector<std::strin
 	return resolved;
 }
 
+// SILIMATE: the public id an SDC name stands for, if any: sniff_module skips $ names, and no id
+// is empty or holds a space or control character (IdString would stop the pass on one)
+static std::optional<IdString> sdc_id(const std::string& name) {
+	if (name.empty())
+		return std::nullopt;
+	for (char ch : name)
+		if ((unsigned)ch <= (unsigned)' ')
+			return std::nullopt;
+	return IdString("\\" + name);
+}
+
+// SILIMATE: each (module, offset) an instance path from the top reaches in path. From mod at
+// from, a '/' either ends an instance name or is part of one (flattened names such as a/b)
+static void path_ends(Design* design, Module* mod, const std::string& path, size_t from,
+		std::vector<std::pair<Module*, size_t>>& ends) {
+	if (std::find(ends.begin(), ends.end(), std::make_pair(mod, from)) != ends.end())
+		return; // reached by another split of the path
+	ends.push_back({mod, from});
+	for (size_t s = path.find('/', from); s != std::string::npos; s = path.find('/', s + 1)) {
+		auto id = sdc_id(path.substr(from, s - from));
+		Cell* cell = id ? mod->cell(*id) : nullptr;
+		if (Module* sub = cell ? design->module(cell->type) : nullptr)
+			path_ends(design, sub, path, s + 1, ends);
+	}
+}
+
+// SILIMATE: the net, and the pins (of any cell), that path names from an end (mod, from)
+static void objects_at(Module* mod, const std::string& path, size_t from, std::vector<Wire*>& found) {
+	auto id = sdc_id(path.substr(from));
+	if (Wire* wire = id ? mod->wire(*id) : nullptr)
+		found.push_back(wire);
+}
+static void objects_at(Module* mod, const std::string& path, size_t from, std::vector<SdcObjects::CellPin>& found) {
+	for (size_t s = path.find('/', from); s != std::string::npos; s = path.find('/', s + 1)) {
+		auto cell_id = sdc_id(path.substr(from, s - from));
+		auto port_id = sdc_id(path.substr(s + 1));
+		Cell* cell = cell_id && port_id ? mod->cell(*cell_id) : nullptr;
+		if (cell && cell->hasPort(*port_id))
+			found.push_back(std::make_pair(cell, *port_id));
+	}
+}
+
+// SILIMATE: under an exact flag, resolve each pattern by walking its path from the top module, at
+// a cost that doesn't grow with the design. Gives what find_matching gives on the listed design.
+template <typename T>
+std::vector<std::tuple<std::string, T, BitSelection>>
+find_exact(Design* design, const MatchConfig& config, const std::vector<std::string> &patterns, const char* obj_type)
+{
+	std::vector<std::tuple<std::string, T, BitSelection>> resolved;
+	for (auto pat : patterns) {
+		std::string path = pat.substr(0, bit_index_pos(pat));
+		BitSelection bits = matches(path, pat, config).second;
+		std::vector<std::pair<Module*, size_t>> ends;
+		path_ends(design, design->top_module(), path, 0, ends);
+		std::vector<T> found;
+		for (auto [mod, from] : ends)
+			objects_at(mod, path, from, found);
+		for (auto& obj : found)
+			resolved.push_back(std::make_tuple(path, obj, bits));
+		if (found.empty())
+			log_warning("No matches in design for %s %s\n", obj_type, pat.c_str());
+	}
+	return resolved;
+}
+
 struct TclOpts {
 	const char* name;
 	std::initializer_list<const char*> legals;
@@ -724,8 +803,14 @@ static int sdc_get_pins_cmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_O
 
 	MatchConfig config(opts.regexp_flag, opts.nocase_flag, opts.hierarchical_flag);
 	std::vector<std::tuple<std::string, SdcObjects::CellPin, BitSelection>> resolved;
-	const auto& pins = objects->design_pins;
-	resolved = find_matching<SdcObjects::CellPin, decltype(pins)>(pins, config, opts.patterns, "pin");
+	// SILIMATE: an exact query walks its paths; only the others need the design listed
+	if (!objects->exact_flag.empty()) {
+		resolved = find_exact<SdcObjects::CellPin>(objects->design, config, opts.patterns, "pin");
+	} else {
+		objects->sniff_design();
+		const auto& pins = objects->design_pins;
+		resolved = find_matching<SdcObjects::CellPin, decltype(pins)>(pins, config, opts.patterns, "pin");
+	}
 
 	// SILIMATE: record the pins, as get_nets records nets
 	if (objects->collect_mode != SdcObjects::CollectMode::FullConstraint)
@@ -736,7 +821,8 @@ static int sdc_get_pins_cmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_O
 
 // SILIMATE: whether every argument is a list of exact names, each with at most one numeric
 // bit index: what a getter resolves without flags, wildcards or ranges. As in matches(), only
-// the last bracket is a bit index, so a generate block's name (gen[0].x[0]) is exact.
+// a last bracket that ends the pattern is a bit index, so a generate block's name (gen[0].x[0],
+// gen[0].u/y) is exact.
 static bool exact_query(int objc, Tcl_Obj* const objv[]) {
 	for (int i = 1; i < objc; i++) {
 		YS_Tcl_Size count;
@@ -745,11 +831,10 @@ static bool exact_query(int objc, Tcl_Obj* const objv[]) {
 			return false;
 		for (YS_Tcl_Size j = 0; j < count; j++) {
 			std::string pat = Tcl_GetString(elems[j]);
-			size_t open = pat.rfind('[');
+			size_t open = bit_index_pos(pat);
 			std::string index = open == std::string::npos ? "0" : pat.substr(open + 1, pat.size() - open - 2);
 			if (pat.empty() || pat[0] == '-' || pat.find_first_of("*?") != std::string::npos ||
-					(open != std::string::npos && pat.back() != ']') || index.empty() ||
-					index.find_first_not_of("0123456789") != std::string::npos)
+					index.empty() || index.find_first_not_of("0123456789") != std::string::npos)
 				return false;
 		}
 	}
@@ -857,8 +942,14 @@ static int sdc_get_nets_cmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_O
 
 	MatchConfig config(opts.regexp_flag, opts.nocase_flag, false);
 	std::vector<std::tuple<std::string, Wire*, BitSelection>> resolved;
-	const auto& ports = objects->design_nets;
-	resolved = find_matching<Wire*, decltype(ports)>(ports, config, opts.patterns, "net");
+	// SILIMATE: an exact query walks its paths; only the others need the design listed
+	if (!objects->exact_flag.empty()) {
+		resolved = find_exact<Wire*>(objects->design, config, opts.patterns, "net");
+	} else {
+		objects->sniff_design();
+		const auto& ports = objects->design_nets;
+		resolved = find_matching<Wire*, decltype(ports)>(ports, config, opts.patterns, "net");
+	}
 
 	for (auto [name, wire, matching_bits] : resolved) {
 		if (objects->collect_mode != SdcObjects::CollectMode::FullConstraint)
