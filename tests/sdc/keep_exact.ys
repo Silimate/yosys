@@ -1,0 +1,65 @@
+# Under -keep_hierarchy, a bracket that doesn't end a name is part of it, and every exact name resolves
+logger -werror "matches nothing" -werror "No matches in design"
+
+# A pin of a generate-loop instance keeps that instance, not the other one of its module
+read_verilog <<EOT
+module leaf(input a, output y);
+	assign y = ~a;
+endmodule
+module top(input [1:0] a, output [1:0] y);
+	genvar i;
+	for (i = 0; i < 2; i = i + 1) begin : gen
+		leaf u(.a(a[i]), .y(y[i]));
+	end
+endmodule
+EOT
+hierarchy -top top
+sdc -keep_hierarchy keep_exact_gen.sdc
+select -assert-count 1 t:leaf a:keep_hierarchy %i
+select -assert-count 1 c:gen?1?.u a:keep_hierarchy %i
+flatten
+select -assert-count 1 t:leaf
+
+# A net in a generate block, named without a bit index, resolves
+design -reset
+read_verilog <<EOT
+module sub(input [1:0] a, output [1:0] y);
+	genvar i;
+	for (i = 0; i < 1; i = i + 1) begin : gen
+		wire [1:0] x = ~a;
+		assign y = x;
+	end
+endmodule
+module top(input [1:0] a, output [1:0] y);
+	sub u(.a(a), .y(y));
+endmodule
+EOT
+hierarchy -top top
+sdc -keep_hierarchy keep_exact_net.sdc
+flatten
+select -assert-mod-count 1 sub
+
+# A pin reached through an instance whose own name holds a '/' resolves
+design -reset
+read_verilog <<EOT
+module leaf(input a, output y);
+	assign y = ~a;
+endmodule
+module mid(input a, output y);
+	leaf u_leaf(.a(a), .y(y));
+endmodule
+module top(input a, output y, output z);
+	mid u(.a(a), .y(y));
+	mid v(.a(a), .y(z));
+endmodule
+EOT
+hierarchy -top top
+cd top
+rename u a/b
+cd ..
+logger -expect log "Keeping mid.u_leaf: the SDC names its pin a/b/u_leaf/y" 1
+sdc -keep_hierarchy keep_exact_flat.sdc
+logger -check-expected
+select -assert-count 1 c:u_leaf a:keep_hierarchy %i
+flatten
+select -assert-count 1 t:leaf
