@@ -96,6 +96,10 @@ struct FoundDuplicates
 	std::vector<DuplicateCell> duplicates;
 };
 
+static const auto unmergeable = StaticCellTypes::Categories::join(
+	StaticCellTypes::categories.has_side_effect,
+	StaticCellTypes::categories.is_nondeterministic);
+
 struct OptMergeThreadWorker
 {
 	const RTLIL::Module *module;
@@ -288,6 +292,8 @@ struct OptMergeThreadWorker
 				continue;
 			if (mode_keepdc && has_dont_care_initval(cell))
 				continue;
+			if (unmergeable(cell->type))
+				continue;
 			if (!cell->known())
 				continue;
 			if (!mode_share_all && !ct.cell_known(cell->type))
@@ -459,7 +465,7 @@ struct OptMergeWorker
 				for (auto &it : remove_cell->connections()) {
 					if (remove_cell->output(it.first)) {
 						RTLIL::SigSpec keep_sig = keep_cell->getPort(it.first);
-						log_debug("    Redirecting output %s: %s = %s\n", it.first,
+						log_debug("    Redirecting output %s: %s = %s\n", module->twines().str(it.first),
 								log_signal(it.second), log_signal(keep_sig));
 						Const init = initvals(keep_sig);
 						initvals.remove_init(it.second);
@@ -555,10 +561,6 @@ struct OptMergePass : public Pass {
 		}
 		ct.cell_types.erase(ID($tribuf));
 		ct.cell_types.erase(ID($_TBUF_));
-		ct.cell_types.erase(ID($anyseq));
-		ct.cell_types.erase(ID($anyconst));
-		ct.cell_types.erase(ID($allseq));
-		ct.cell_types.erase(ID($allconst));
 
 		int total_count = 0;
 		for (auto module : design->selected_modules()) {

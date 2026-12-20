@@ -33,5 +33,5 @@ logger -expect log "wire input 3 \\VDD" 1
 logger -expect log "attribute .pg_type .primary_ground" 1
 logger -expect log "wire input 4 \\VSS" 1
 logger -expect-no-warnings
-dump =MACRO
+dump -readable =MACRO
 logger -check-expected

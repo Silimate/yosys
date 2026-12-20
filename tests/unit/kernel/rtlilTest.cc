@@ -22,7 +22,7 @@ namespace RTLIL {
 			if (logger().empty()) logger().add_sink<ConsoleLogSink>();
 		}
 		virtual void SetUp() override {
-			IdString::ensure_prepopulated();
+			StaticTwines::init();
 		}
 	};
 
@@ -335,19 +335,19 @@ namespace RTLIL {
 	}
 
 	TEST_F(KernelRtlilTest, ModuleAddWireWidthLimit) {
-		std::unique_ptr<Module> mod = std::make_unique<Module>();
-		EXPECT_DEATH(mod->addWire(ID(test), RTLIL::WIDTH_LIMIT), "");
-		EXPECT_NO_FATAL_FAILURE(mod->addWire(ID(test), RTLIL::WIDTH_LIMIT - 1));
+		std::unique_ptr<Design> design = std::make_unique<Design>();
+		Module *mod = design->addModule("$test_mod");
+		EXPECT_DEATH(mod->addWire("\\test", RTLIL::WIDTH_LIMIT), "");
+		EXPECT_NO_FATAL_FAILURE(mod->addWire("\\test2", RTLIL::WIDTH_LIMIT - 1));
 	}
 
 	TEST_F(KernelRtlilTest, ModuleRtlilDumpIgnoresAttributeOrder) {
-		std::unique_ptr<Module> fwd = std::make_unique<Module>();
-		std::unique_ptr<Module> rev = std::make_unique<Module>();
-		fwd->name = rev->name = ID(m);
-		for (auto name : {ID(zz), ID(aa), ID(mm)})
-			fwd->set_string_attribute(name, "1");
-		for (auto name : {ID(mm), ID(aa), ID(zz)})
-			rev->set_string_attribute(name, "1");
+		Design fwd_design, rev_design;
+		Module *fwd = fwd_design.addModule("\\m"), *rev = rev_design.addModule("\\m");
+		for (auto name : {"\\zz", "\\aa", "\\mm"})
+			fwd->set_string_attribute(fwd_design.twines().add(name), "1");
+		for (auto name : {"\\mm", "\\aa", "\\zz"})
+			rev->set_string_attribute(rev_design.twines().add(name), "1");
 		EXPECT_EQ(fwd->rtlil_dump(), rev->rtlil_dump());
 
 		std::unique_ptr<Module> copy(fwd->clone());
@@ -431,34 +431,21 @@ namespace RTLIL {
 		EXPECT_FALSE(Const().is_onehot(&pos));
 	}
 
-	TEST_F(KernelRtlilTest, OwningIdString) {
-		OwningIdString own("\\figblortle");
-		OwningIdString::collect_garbage();
-		EXPECT_EQ(own.str(), "\\figblortle");
-	}
-
 	TEST_F(KernelRtlilTest, LookupAutoidxId) {
-		IdString id = NEW_ID;
-		IdString id2 = IdString(id.str());
-		EXPECT_EQ(id, id2);
+		TwinePool twines;
+		IdString id = twines.add(NEW_ID);
+		EXPECT_EQ(twines.find(twines.str(id)), id);
 	}
 
 	TEST_F(KernelRtlilTest, NewIdBeginsWith) {
-		IdString id = NEW_ID;
-		EXPECT_TRUE(id.begins_with("$auto"));
-		EXPECT_FALSE(id.begins_with("xyz"));
-		EXPECT_TRUE(id.begins_with("$auto$"));
-		EXPECT_FALSE(id.begins_with("abcdefghijklmn"));
-		EXPECT_TRUE(id.begins_with("$auto$rtlilTest"));
-		EXPECT_FALSE(id.begins_with("$auto$rtlilX"));
-	}
-
-	TEST_F(KernelRtlilTest, NewIdIndexing) {
-		IdString id = NEW_ID;
-		std::string str = id.str();
-		for (int i = 0; i < GetSize(str) + 1; ++i) {
-			EXPECT_EQ(id[i], str.c_str()[i]);
-		}
+		TwinePool twines;
+		std::string id = twines.str(twines.add(NEW_ID));
+		EXPECT_TRUE(id.starts_with("$auto"));
+		EXPECT_FALSE(id.starts_with("xyz"));
+		EXPECT_TRUE(id.starts_with("$auto$"));
+		EXPECT_FALSE(id.starts_with("abcdefghijklmn"));
+		EXPECT_TRUE(id.starts_with("$auto$rtlilTest"));
+		EXPECT_FALSE(id.starts_with("$auto$rtlilX"));
 	}
 
 	class WireRtlVsHdlIndexConversionTest :
@@ -487,8 +474,9 @@ namespace RTLIL {
 	);
 
 	TEST_P(WireRtlVsHdlIndexConversionTest, WireRtlVsHdlIndexConversion) {
-		std::unique_ptr<Module> mod = std::make_unique<Module>();
-		Wire *wire = mod->addWire(ID(test), 10);
+		std::unique_ptr<Design> design = std::make_unique<Design>();
+		Module *mod = design->addModule("$test_mod");
+		Wire *wire = mod->addWire("\\test", 10);
 
 		auto [upto, start_offset, width] = GetParam();
 

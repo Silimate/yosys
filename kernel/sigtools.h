@@ -30,9 +30,7 @@ struct SigPool
 		bitDef_t() : std::pair<RTLIL::Wire*, int>(NULL, 0) { }
 		bitDef_t(const RTLIL::SigBit &bit) : std::pair<RTLIL::Wire*, int>(bit.wire, bit.offset) { }
 		[[nodiscard]] Hasher hash_into(Hasher h) const {
-			h.eat(first->name);
-			h.eat(second);
-			return h;
+			return RTLIL::SigBit(first, second).hash_into(h);
 		}
 	};
 
@@ -148,9 +146,7 @@ struct SigSet
 		bitDef_t() : std::pair<RTLIL::Wire*, int>(NULL, 0) { }
 		bitDef_t(const RTLIL::SigBit &bit) : std::pair<RTLIL::Wire*, int>(bit.wire, bit.offset) { }
 		[[nodiscard]] Hasher hash_into(Hasher h) const {
-			h.eat(first->name);
-			h.eat(second);
-			return h;
+			return RTLIL::SigBit(first, second).hash_into(h);
 		}
 	};
 
@@ -196,7 +192,8 @@ struct SigSet
 				bits[bit].erase(data.begin(), data.end());
 	}
 
-	void find(const RTLIL::SigSpec &sig, std::set<T> &result)
+	template <class C>
+	void find(const RTLIL::SigSpec &sig, std::set<T, C> &result)
 	{
 		for (const auto &bit : sig)
 			if (bit.wire != NULL) {

@@ -36,7 +36,7 @@ match neg
 	// Select neg of form -(a-b)
 	select neg->type == $neg
 
-	index <SigSpec> remove_bottom_padding(port(neg, \A)) === sub_y
+	index <SigSpec> PeepoptMuldivC::remove_bottom_padding(port(neg, \A)) === sub_y
 endmatch
 
 code
@@ -57,7 +57,7 @@ code
 	autoremove(neg);
 
 	// Log, fixup, accept
-	log("sub_neg pattern in %s: neg=%s, sub=%s\n", log_id(module), log_id(neg), log_id(sub));
+	log("sub_neg pattern in %s: neg=%s, sub=%s\n", module, neg, sub);
 	sub->fixup_parameters();
 	accept;
 endcode

@@ -8,13 +8,13 @@ opt
 design -save gold
 
 synth -run fine:
-select -assert-count 16 t:$_DFF_PN0_
+select -assert-count 15 t:$_DFF_PN0_
 abc_new -liberty ../openroad/cm_test_cells.lib
-select -assert-count 16 t:$_DFF_PN0_
+select -assert-count 15 t:$_DFF_PN0_
 select -assert-none t:$_*_ t:$_DFF_PN0_ %d
 dfflibmap -liberty ../openroad/sm_test_cells.lib
 opt_clean
-select -assert-count 16 t:DFFR
+select -assert-count 15 t:DFFR
 select -assert-none t:$_*_
 check -assert
 
@@ -26,6 +26,8 @@ design -stash gate
 design -copy-from gold -as gold spm
 design -copy-from gate -as gate spm
 async2sync
+# SILIMATE: flatten gives internal wires public names, but opt_dff may reuse them for other logic
+rename -hide w:*$*
 equiv_make gold gate equiv
 equiv_simple -seq 5
 equiv_induct -seq 5

@@ -169,7 +169,7 @@ struct CheckPass : public Pass {
 						for (auto bit : sigmap(action.first)) {
 							wire_drivers[bit].push_back(
 								stringf("action %s <= %s (case rule) in process %s",
-										log_signal(action.first), log_signal(action.second), proc_it.first.unescape()));
+										log_signal(action.first), log_signal(action.second), module->twines().unescaped_str(proc_it.first)));
 							if (bit.wire)
 								proc_driven_bits.insert(bit);
 						}
@@ -193,7 +193,7 @@ struct CheckPass : public Pass {
 						for (auto bit : sigmap(action.first)) {
 							wire_drivers[bit].push_back(
 								stringf("action %s <= %s (sync rule) in process %s",
-										log_signal(action.first), log_signal(action.second), proc_it.first.unescape()));
+										log_signal(action.first), log_signal(action.second), module->twines().unescaped_str(proc_it.first)));
 							if (bit.wire && sync->type != RTLIL::SyncType::STi)
 								proc_driven_bits.insert(bit);
 						}
@@ -231,15 +231,16 @@ struct CheckPass : public Pass {
 					SigBit to = sigmap(to_portsig[to_bit]);
 
 					if (from.wire && to.wire)
-						topo.edge(std::make_pair(from.wire->name, from.offset), std::make_pair(to.wire->name, to.offset));
+						topo.edge(std::make_pair(IdString(from.wire->name), from.offset), std::make_pair(IdString(to.wire->name), to.offset));
 				}
 
 				bool detail_costly(Cell *cell) {
-					// Only those cell types for which the edge data can expode quadratically
-					// in port widths are those for us to check.
+					// Only check cell types where edge data can explode quadratically with port widths.
 					if (!cell->type.in(
 							ID($add), ID($sub),
 							ID($shl), ID($shr), ID($sshl), ID($sshr), ID($shift), ID($shiftx),
+							ID($mul), ID($div), ID($mod), ID($divfloor), ID($modfloor), ID($pow),
+							ID($lut), ID($sop), ID($alu), ID($lcu), ID($macc), ID($macc_v2),
 							ID($pmux), ID($bmux)))
 						return false;
 
@@ -281,14 +282,14 @@ struct CheckPass : public Pass {
 						if (cell->input(conn.first))
 						for (auto bit : sigmap(conn.second))
 						if (bit.wire)
-							topo.edge(std::make_pair(bit.wire->name, bit.offset),
-									  std::make_pair(cell->name, -1));
+							topo.edge(std::make_pair(IdString(bit.wire->name), bit.offset),
+									  std::make_pair(IdString(cell->name), -1));
 
 						if (cell->output(conn.first))
 						for (auto bit : sigmap(conn.second))
 						if (bit.wire)
-							topo.edge(std::make_pair(cell->name, -1),
-									  std::make_pair(bit.wire->name, bit.offset));
+							topo.edge(std::make_pair(IdString(cell->name), -1),
+									  std::make_pair(IdString(bit.wire->name), bit.offset));
 					}
 
 					// Return false to signify the fallback
@@ -335,7 +336,7 @@ struct CheckPass : public Pass {
 						if (output && !input && bit.wire)
 						wire_drivers_count[bit]++;
 						if (output && (bit.wire || !input))
-							wire_drivers[bit].push_back(stringf("port %s[%d] of cell %s (%s)", conn.first.unescape(), i,
+							wire_drivers[bit].push_back(stringf("port %s[%d] of cell %s (%s)", cell->twines().unescaped_str(conn.first), i,
 																cell, cell->type.unescape()));
 						if (output)
 							driver_cells[bit] = cell;
@@ -436,8 +437,8 @@ struct CheckPass : public Pass {
 							SigBit edge_to = sigmap(cell->getPort(to_port))[to_bit];
 
 							if (edge_from == from && edge_to == to && nhits++ < HITS_LIMIT)
-								message += stringf("      %s[%d] --> %s[%d]\n", from_port.unescape(), from_bit,
-												   to_port.unescape(), to_bit);
+								message += stringf("      %s[%d] --> %s[%d]\n", cell->twines().unescaped_str(from_port), from_bit,
+												   cell->twines().unescaped_str(to_port), to_bit);
 							if (nhits == HITS_LIMIT)
 								message += "      ...\n";
 						}
@@ -445,7 +446,7 @@ struct CheckPass : public Pass {
 
 					Wire *wire = module->wire(pair.first);
 					log_assert(wire);
-					SigBit bit(module->wire(pair.first), pair.second);
+					SigBit bit(wire, pair.second);
 					log_assert(driver_cells.count(bit));
 					Cell *driver = driver_cells.at(bit);
 

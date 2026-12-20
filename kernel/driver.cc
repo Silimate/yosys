@@ -162,9 +162,7 @@ void ColorConsoleLogSink::log(const LogMessage &msg)
 	FILE *f = (error_output || msg.severity == LogSeverity::Error) ? stderr : stdout;
 
 	if (logger().get_log_time() && next_print_log) {
-		auto elapsed = msg.timestamp - logger().get_initial_time();
-		auto us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed);
-		std::string time_str = stringf("[%05d.%06d] ", int(us.count() / 1'000'000),int(us.count() % 1'000'000));
+		std::string time_str = stringf("[%05d.%06d] ", int(msg.timestamp_us / 1'000'000), int(msg.timestamp_us % 1'000'000));
 		fmt::print(f, fg(fmt::terminal_color::blue), "{}", time_str);
 		next_print_log = false;
 	}
@@ -342,10 +340,6 @@ int main(int argc, char **argv)
 	options.add_options("developer")
 		("X,trace", "enable tracing of core data structure changes. for debugging")
 		("M,randomize-pointers", "will slightly randomize allocated pointer addresses. for debugging")
-		("autoidx", "start counting autoidx up from <seed>, similar effect to --hash-seed",
-			cxxopts::value<uint64_t>(), "<idx>")
-		("hash-seed", "mix up hashing values with <seed>, for extreme optimization and testing",
-			cxxopts::value<uint64_t>(), "<seed>")
 		("A,abort", "will call abort() at the end of the script. for debugging")
 		("x,experimental", "do not print warnings for the experimental <feature>",
 			cxxopts::value<std::vector<std::string>>(), "<feature>")
@@ -501,14 +495,6 @@ int main(int argc, char **argv)
 		if (result.count("perffile")) perffile = result["perffile"].as<std::string>();
 		if (result.count("infile")) {
 			frontend_files = result["infile"].as<std::vector<std::string>>();
-		}
-		if (result.count("autoidx")) {
-			int idx = result["autoidx"].as<uint64_t>();
-			autoidx = idx;
-		}
-		if (result.count("hash-seed")) {
-			int seed = result["hash-seed"].as<uint64_t>();
-			Hasher::set_fudge((Hasher::hash_t)seed);
 		}
 
 		if (!is_colored(stdout) || !is_colored(stderr)) {
@@ -676,15 +662,15 @@ int main(int argc, char **argv)
 #endif
 	} else {
 		if (run_shell)
-			shell(yosys_design);
+			shell(yosys_design.get());
 		else
 			run_backend(output_filename, backend_command);
 	}
 
 	yosys_design->check();
-	for (auto it : saved_designs)
+	for (auto &it : saved_designs)
 		it.second->check();
-	for (auto it : pushed_designs)
+	for (auto &it : pushed_designs)
 		it->check();
 
 	if (!depsfile.empty())
@@ -761,8 +747,8 @@ int main(int argc, char **argv)
 				std::chrono::steady_clock::now() - wall_clock_start).count();
 
 		log("End of script. Logfile hash: %s%stime: %.2fs, user: %.2fs, system: %.2fs%s\n", hash,
-				stats_divider.c_str(), wall_seconds, ru_buffer.ru_utime.tv_sec + 1e-6 * ru_buffer.ru_utime.tv_usec,
-				ru_buffer.ru_stime.tv_sec + 1e-6 * ru_buffer.ru_stime.tv_usec, meminfo.c_str());
+				stats_divider, wall_seconds, ru_buffer.ru_utime.tv_sec + 1e-6 * ru_buffer.ru_utime.tv_usec,
+				ru_buffer.ru_stime.tv_sec + 1e-6 * ru_buffer.ru_stime.tv_usec, meminfo);
 #endif
 		log("%s\n", yosys_maybe_version());
 
@@ -775,11 +761,9 @@ int main(int argc, char **argv)
 				total_ns += pass_ns;
 				timedat.insert(make_tuple(pass_ns, it.second->call_counter, it.first));
 			}
-		{
-			auto gc_ns = RTLIL::OwningIdString::garbage_collection_ns() + 1;
-			total_ns += gc_ns;
-			timedat.insert(make_tuple(gc_ns,
-					RTLIL::OwningIdString::garbage_collection_count(), "id_gc"));
+		if (twine_gc_count) {
+			total_ns += twine_gc_ns;
+			timedat.insert(make_tuple(twine_gc_ns, twine_gc_count, "twine_gc"));
 		}
 
 		if (timing_details)
@@ -787,7 +771,7 @@ int main(int argc, char **argv)
 			log("Time spent:\n");
 			for (auto it = timedat.rbegin(); it != timedat.rend(); it++) {
 				log("%5d%% %5d calls %8.3f sec %s\n", int(100*std::get<0>(*it) / total_ns),
-						std::get<1>(*it), std::get<0>(*it) / 1000000000.0, std::get<2>(*it).c_str());
+						std::get<1>(*it), std::get<0>(*it) / 1000000000.0, std::get<2>(*it));
 			}
 		}
 		else
@@ -800,7 +784,7 @@ int main(int argc, char **argv)
 					break;
 				}
 				message += stringf("%s %d%% %dx %s (%d sec)", out_count ? "," : "", int(100*std::get<0>(*it) / total_ns),
-						std::get<1>(*it), std::get<2>(*it).c_str(), int(std::get<0>(*it) / 1000000000));
+						std::get<1>(*it), std::get<2>(*it), int(std::get<0>(*it) / 1000000000));
 			}
 			message += out_count ? "" : " no commands executed";
 			log("%s\n", message);

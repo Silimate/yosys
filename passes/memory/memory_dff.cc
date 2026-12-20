@@ -29,12 +29,20 @@
 USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
 
+// For each other branch in a traversed mux, record:
+// - the S input signal
+// - the value it has for this branch to be taken
+// - the data bits passed through
+struct OtherBranch {
+	SigSpec sig_s;
+	Const s_val;
+	SigSpec sig_other;
+};
+
 struct MuxData {
 	int base_idx;
 	int size;
-	bool is_b;
-	SigSpec sig_s;
-	std::vector<SigSpec> sig_other;
+	std::vector<OtherBranch> others;
 };
 
 struct PortData {
@@ -64,25 +72,23 @@ struct MemQueryCache
 	// Some caches.
 	dict<std::pair<int, SigBit>, bool> cache_can_collide_rdwr;
 	dict<std::tuple<int, int, SigBit, SigBit>, bool> cache_can_collide_together;
-	dict<std::tuple<int, SigBit, SigBit, bool>, bool> cache_is_w2rbyp;
-	dict<std::tuple<SigBit, bool>, bool> cache_impossible_with_ren;
+	dict<std::tuple<int, SigBit, int>, bool> cache_is_w2rbyp;
+	dict<int, bool> cache_impossible_with_ren;
 
 	MemQueryCache(QuickConeSat &qcsat, Mem &mem, MemRd &port, FfData &ff) : qcsat(qcsat), mem(mem), port(port), ff(ff) {
 		// port_ren is an upper bound on when we care about the value fetched
 		// from memory this cycle.
 		int ren = ezSAT::CONST_TRUE;
-		if (ff.has_ce) {
-			ren = qcsat.importSigBit(ff.sig_ce);
-			if (!ff.pol_ce)
-				ren = qcsat.ez->NOT(ren);
-		}
-		if (ff.has_srst) {
-			int nrst = qcsat.importSigBit(ff.sig_srst);
-			if (ff.pol_srst)
-				nrst = qcsat.ez->NOT(nrst);
-			ren = qcsat.ez->AND(ren, nrst);
-		}
+		if (ff.has_ce)
+			ren = import_bit(ff.sig_ce, !ff.pol_ce);
+		if (ff.has_srst)
+			ren = qcsat.ez->AND(ren, import_bit(ff.sig_srst, ff.pol_srst));
 		port_ren = ren;
+	}
+
+	int import_bit(SigBit bit, bool invert) {
+		int res = qcsat.importSigBit(bit);
+		return invert ? qcsat.ez->NOT(res) : res;
 	}
 
 	// Returns ezSAT variable that is true iff the two addresses are the same.
@@ -132,8 +138,8 @@ struct MemQueryCache
 
 	// Returns true if the given mux selection signal is a valid data-bypass
 	// signal in soft transparency logic for a given write port bit.
-	bool is_w2rbyp(int widx, SigBit wen, SigBit sel, bool neg_sel) {
-		std::tuple<int, SigBit, SigBit, bool> key(widx, wen, sel, neg_sel);
+	bool is_w2rbyp(int widx, SigBit wen, int sel_sat) {
+		std::tuple<int, SigBit, int> key(widx, wen, sel_sat);
 		auto it = cache_is_w2rbyp.find(key);
 		if (it != cache_is_w2rbyp.end())
 			return it->second;
@@ -141,9 +147,6 @@ struct MemQueryCache
 		int aeq = addr_eq(port.addr, wport.addr);
 		int wen_sat = qcsat.importSigBit(wen);
 		int sel_expected = qcsat.ez->AND(aeq, wen_sat);
-		int sel_sat = qcsat.importSigBit(sel);
-		if (neg_sel)
-			sel_sat = qcsat.ez->NOT(sel_sat);
 		qcsat.prepare();
 		bool res = !qcsat.ez->solve(port_ren, qcsat.ez->XOR(sel_expected, sel_sat));
 		cache_is_w2rbyp[key] = res;
@@ -152,50 +155,58 @@ struct MemQueryCache
 
 	// Returns true if the given mux selection signal can never be true
 	// when this port is active.
-	bool impossible_with_ren(SigBit sel, bool neg_sel) {
-		std::tuple<SigBit, bool> key(sel, neg_sel);
-		auto it = cache_impossible_with_ren.find(key);
+	bool impossible_with_ren(int sel_sat) {
+		auto it = cache_impossible_with_ren.find(sel_sat);
 		if (it != cache_impossible_with_ren.end())
 			return it->second;
-		int sel_sat = qcsat.importSigBit(sel);
-		if (neg_sel)
-			sel_sat = qcsat.ez->NOT(sel_sat);
 		qcsat.prepare();
 		bool res = !qcsat.ez->solve(port_ren, sel_sat);
-		cache_impossible_with_ren[key] = res;
+		cache_impossible_with_ren[sel_sat] = res;
 		return res;
 	}
 
 	// Helper for data_eq: walks up a multiplexer when the value of its
 	// sel signal is constant under the assumption that this read port
 	// is active and a given other mux sel signal is true.
-	bool walk_up_mux_cond(SigBit sel, bool neg_sel, SigBit &bit) {
+	bool walk_up_mux_cond(int sel_sat, SigBit &bit) {
 		auto &drivers = qcsat.modwalker.signal_drivers[qcsat.modwalker.sigmap(bit)];
 		if (GetSize(drivers) != 1)
 			return false;
 		auto driver = *drivers.begin();
-		if (!driver.cell->type.in(ID($mux), ID($pmux)))
+		if (!driver.cell->type.in(ID($mux), ID($pmux), ID($bmux)))
 			return false;
 		log_assert(driver.port == ID::Y);
 		SigSpec sig_s = driver.cell->getPort(ID::S);
-		int sel_sat = qcsat.importSigBit(sel);
-		if (neg_sel)
-			sel_sat = qcsat.ez->NOT(sel_sat);
-		bool all_0 = true;
 		int width = driver.cell->parameters.at(ID::WIDTH).as_int();
-		for (int i = 0; i < GetSize(sig_s); i++) {
-			int sbit = qcsat.importSigBit(sig_s[i]);
+		if (driver.cell->type == ID($bmux)) {
+			auto sel = qcsat.importSig(sig_s);
 			qcsat.prepare();
-			if (!qcsat.ez->solve(port_ren, sel_sat, qcsat.ez->NOT(sbit))) {
-				bit = driver.cell->getPort(ID::B)[i * width + driver.offset];
+			int word = 0;
+			for (int i = 0; i < GetSize(sig_s); i++) {
+				if (!qcsat.ez->solve(port_ren, sel_sat, qcsat.ez->NOT(sel[i]))) {
+					word |= 1 << i;
+				}
+				else if (qcsat.ez->solve(port_ren, sel_sat, sel[i]))
+					return false;
+			}
+			bit = driver.cell->getPort(ID::A)[word * width + driver.offset];
+			return true;
+		} else {
+			bool all_0 = true;
+			for (int i = 0; i < GetSize(sig_s); i++) {
+				int sbit = qcsat.importSigBit(sig_s[i]);
+				qcsat.prepare();
+				if (!qcsat.ez->solve(port_ren, sel_sat, qcsat.ez->NOT(sbit))) {
+					bit = driver.cell->getPort(ID::B)[i * width + driver.offset];
+					return true;
+				}
+				if (qcsat.ez->solve(port_ren, sel_sat, sbit))
+					all_0 = false;
+			}
+			if (all_0) {
+				bit = driver.cell->getPort(ID::A)[driver.offset];
 				return true;
 			}
-			if (qcsat.ez->solve(port_ren, sel_sat, sbit))
-				all_0 = false;
-		}
-		if (all_0) {
-			bit = driver.cell->getPort(ID::A)[driver.offset];
-			return true;
 		}
 		return false;
 	}
@@ -205,14 +216,19 @@ struct MemQueryCache
 	// is true.  Used to match transparency logic data with write port data.
 	// The walk_up_mux_cond part is necessary because write ports in yosys
 	// tend to be connected to things like (wen ? wdata : 'x).
-	bool data_eq(SigBit sel, bool neg_sel, SigBit dbit, SigBit odbit) {
+	bool data_eq(int sel_sat, SigBit dbit, SigBit odbit) {
 		if (qcsat.modwalker.sigmap(dbit) == qcsat.modwalker.sigmap(odbit))
 			return true;
-		while (walk_up_mux_cond(sel, neg_sel, dbit));
-		while (walk_up_mux_cond(sel, neg_sel, odbit));
+		while (walk_up_mux_cond(sel_sat, dbit));
+		while (walk_up_mux_cond(sel_sat, odbit));
 		return qcsat.modwalker.sigmap(dbit) == qcsat.modwalker.sigmap(odbit);
 	}
 };
+
+static bool same_clock(const MemWr &wport, const FfData &ff)
+{
+	return wport.clk_enable && wport.clk == ff.sig_clk && wport.clk_polarity == ff.pol_clk;
+}
 
 struct MemoryDffWorker
 {
@@ -222,9 +238,8 @@ struct MemoryDffWorker
 	FfMergeHelper merger;
 	bool flag_no_rw_check;
 
-	MemoryDffWorker(Module *module, bool flag_no_rw_check) : module(module), modwalker(module->design), flag_no_rw_check(flag_no_rw_check)
+	MemoryDffWorker(Module *module, bool flag_no_rw_check) : module(module), modwalker(module->design, module), flag_no_rw_check(flag_no_rw_check)
 	{
-		modwalker.setup(module);
 		initvals.set(&modwalker.sigmap, module);
 		merger.set(&initvals, module);
 	}
@@ -239,50 +254,75 @@ struct MemoryDffWorker
 			did_something = false;
 			int prev_idx = -1;
 			Cell *prev_cell = nullptr;
-			bool prev_is_b = false;
+			int prev_input_word = -1;
 			for (int i = 0; i < GetSize(data); i++) {
 				SigBit bit = modwalker.sigmap(data[i]);
 				auto &consumers = modwalker.signal_consumers[bit];
 				if (GetSize(consumers) != 1 || modwalker.signal_outputs.count(bit))
 					continue;
 				auto consumer = *consumers.begin();
-				bool is_b;
+				int input_word;
+				bool is_bmux = false;
 				if (consumer.cell->type == ID($mux)) {
 					if (consumer.port == ID::A) {
-						is_b = false;
+						input_word = 0;
 					} else if (consumer.port == ID::B) {
-						is_b = true;
+						input_word = 1;
 					} else {
 						continue;
 					}
 				} else if (consumer.cell->type == ID($pmux)) {
 					if (consumer.port == ID::A) {
-						is_b = false;
+						input_word = 0;
 					} else {
 						continue;
 					}
+				} else if (consumer.cell->type == ID($bmux)) {
+					if (consumer.port != ID::A) {
+						continue;
+					}
+					is_bmux = true;
 				} else {
 					continue;
 				}
+				SigSpec s = consumer.cell->getPort(ID::S);
 				SigSpec y = consumer.cell->getPort(ID::Y);
-				int mux_width = GetSize(y);
-				SigBit ybit = y.extract(consumer.offset);
-				if (prev_cell != consumer.cell || prev_idx+1 != i || prev_is_b != is_b) {
+				int word_width = GetSize(y);
+				int num_words = is_bmux ? (1 << GetSize(s)) : GetSize(s);
+				if (is_bmux) input_word = consumer.offset / word_width;
+				int y_offset = consumer.offset % word_width;
+				SigBit ybit = y.extract(y_offset);
+				if (prev_cell != consumer.cell || prev_idx+1 != i || prev_input_word != input_word) {
 					MuxData md;
 					md.base_idx = i;
 					md.size = 0;
-					md.is_b = is_b;
-					md.sig_s = consumer.cell->getPort(ID::S);
-					md.sig_other.resize(GetSize(md.sig_s));
+					for (int j = 0; j < num_words; j++) {
+						if (is_bmux) {
+							if (j == input_word) continue;
+							md.others.push_back({s, Const(j, GetSize(s)), SigSpec()});
+						}
+						else
+							md.others.push_back({s[j], input_word == 0 ? State::S1 : State::S0, SigSpec()});
+					}
 					prev_cell = consumer.cell;
-					prev_is_b = is_b;
+					prev_input_word = input_word;
 					res.push_back(md);
 				}
 				auto &md = res.back();
 				md.size++;
-				for (int j = 0; j < GetSize(md.sig_s); j++) {
-					SigBit obit = consumer.cell->getPort(is_b ? ID::A : ID::B).extract(j * mux_width + consumer.offset);
-					md.sig_other[j].append(obit);
+
+				int other_branch = 0;
+				for (int j = 0; j < num_words; j++) {
+					IdString port;
+					if (is_bmux) {
+						if (j == input_word) continue;
+						port = ID::A;
+					} else {
+						port = input_word == 0 ? ID::B : ID::A;
+					}
+					SigBit obit = consumer.cell->getPort(port).extract(j * word_width + y_offset);
+					md.others[other_branch].sig_other.append(obit);
+					other_branch++;
 				}
 				prev_idx = i;
 				data[i] = ybit;
@@ -345,7 +385,7 @@ struct MemoryDffWorker
 			return;
 		}
 		if (!ff.has_clk) {
-			log(    "output latches are not supported.\n");
+			log("    output latches are not supported.\n");
 			return;
 		}
 		if (ff.has_aload) {
@@ -375,19 +415,11 @@ struct MemoryDffWorker
 		for (int i = 0; i < GetSize(mem.wr_ports); i++) {
 			PortData pd;
 			auto &wport = mem.wr_ports[i];
-			pd.relevant = true;
-			if (!wport.clk_enable)
-				pd.relevant = false;
-			if (wport.clk != ff.sig_clk)
-				pd.relevant = false;
-			if (wport.clk_polarity != ff.pol_clk)
-				pd.relevant = false;
 			// In theory, we *could* support mismatched width
 			// ports here.  However, it's not worth it — wide
 			// ports are recognized *after* memory_dff in
 			// a normal flow.
-			if (wport.wide_log2 != port.wide_log2)
-				pd.relevant = false;
+			pd.relevant = same_clock(wport, ff) && wport.wide_log2 == port.wide_log2;
 			pd.uncollidable_mask.resize(GetSize(port.data));
 			pd.transparency_mask.resize(GetSize(port.data));
 			pd.collision_x_mask.resize(GetSize(port.data));
@@ -414,9 +446,9 @@ struct MemoryDffWorker
 			// mux, so that the transparency priority validation check
 			// below sees transparency information as of previous mux.
 			std::vector<std::pair<PortData&, int>> trans_queue;
-			for (int sel_idx = 0; sel_idx < GetSize(md.sig_s); sel_idx++) {
-				SigBit sbit = md.sig_s[sel_idx];
-				SigSpec &odata = md.sig_other[sel_idx];
+			for (int sel_idx = 0; sel_idx < GetSize(md.others); sel_idx++) {
+				auto &[sbit, sval, odata] = md.others[sel_idx];
+				int sel_sat = qcsat.ez->vec_eq(qcsat.importSig(sbit), qcsat.importSig(sval));
 				for (int bitidx = md.base_idx; bitidx < md.base_idx+md.size; bitidx++) {
 					SigBit odbit = odata[bitidx-md.base_idx];
 					bool recognized = false;
@@ -427,7 +459,7 @@ struct MemoryDffWorker
 							continue;
 						if (pd.uncollidable_mask[bitidx])
 							continue;
-						bool match = cache.is_w2rbyp(pi, wport.en[bitidx], sbit, md.is_b);
+						bool match = cache.is_w2rbyp(pi, wport.en[bitidx], sel_sat);
 						if (!match)
 							continue;
 						// If we got here, we recognized this mux sel
@@ -436,7 +468,7 @@ struct MemoryDffWorker
 							// 'x, mark collision don't care.
 							pd.collision_x_mask[bitidx] = true;
 							pd.transparency_mask[bitidx] = false;
-						} else if (cache.data_eq(sbit, md.is_b, wport.data[bitidx], odbit)) {
+						} else if (cache.data_eq(sel_sat, wport.data[bitidx], odbit)) {
 							// Correct data value, mark transparency,
 							// but only after verifying that priority
 							// is fine.
@@ -465,7 +497,7 @@ struct MemoryDffWorker
 						// active.
 						if (odbit == State::Sx)
 							continue;
-						if (cache.impossible_with_ren(sbit, md.is_b))
+						if (cache.impossible_with_ren(sel_sat))
 							continue;
 						log("    FF found, but with a mux select that doesn't seem to correspond to transparency logic.\n");
 						return;
@@ -582,9 +614,8 @@ struct MemoryDffWorker
 			log("    address FF has fully-defined init value, not supported.\n");
 			return;
 		}
-		for (int i = 0; i < GetSize(mem.wr_ports); i++) {
-			auto &wport = mem.wr_ports[i];
-			if (!wport.clk_enable || wport.clk != ff.sig_clk || wport.clk_polarity != ff.pol_clk) {
+		for (auto &wport : mem.wr_ports) {
+			if (!same_clock(wport, ff)) {
 				log("    address FF clock is not compatible with write clock.\n");
 				return;
 			}
@@ -604,9 +635,8 @@ struct MemoryDffWorker
 		log("    merged address FF to cell.\n");
 	}
 
-	void run()
+	void run(std::vector<Mem>& memories)
 	{
-		std::vector<Mem> memories = Mem::get_selected_memories(module);
 		for (auto &mem : memories) {
 			QuickConeSat qcsat(modwalker);
 			for (int i = 0; i < GetSize(mem.rd_ports); i++) {
@@ -622,6 +652,15 @@ struct MemoryDffWorker
 		}
 	}
 };
+
+static bool has_async_rd_port(const std::vector<Mem> &memories)
+{
+	for (auto &mem : memories)
+		for (auto &port : mem.rd_ports)
+			if (!port.clk_enable)
+				return true;
+	return false;
+}
 
 struct MemoryDffPass : public Pass {
 	MemoryDffPass() : Pass("memory_dff", "merge input/output DFFs into memory read ports") { }
@@ -657,8 +696,11 @@ struct MemoryDffPass : public Pass {
 		extra_args(args, argidx, design);
 
 		for (auto mod : design->selected_modules()) {
-			MemoryDffWorker worker(mod, flag_no_rw_check);
-			worker.run();
+			std::vector<Mem> memories = Mem::get_selected_memories(mod);
+			if (has_async_rd_port(memories)) {
+				MemoryDffWorker worker(mod, flag_no_rw_check);
+				worker.run(memories);
+			}
 		}
 	}
 } MemoryDffPass;

@@ -17,9 +17,12 @@
  *
  */
 
+#include "kernel/rtlil.h"
 #include "kernel/yosys.h"
 #include "kernel/celltypes.h"
 #include "kernel/log_help.h"
+
+#include <charconv>
 
 #ifndef _WIN32
 #  include <dirent.h>
@@ -48,7 +51,7 @@ struct ShowWorker
 
 	vector<shared_str> dot_escape_store;
 	std::map<RTLIL::IdString, int> dot_id2num_store;
-	std::map<RTLIL::IdString, int> autonames;
+	std::map<std::string, int> autonames;
 	int single_idx_count;
 
 	struct net_conn { std::set<std::pair<std::string, int>> in, out; std::string color; };
@@ -66,6 +69,7 @@ struct ShowWorker
 	bool abbreviateIds;
 	bool notitle;
 	bool href;
+	bool pack;
 	int page_counter;
 
 	const std::vector<std::pair<std::string, RTLIL::Selection>> &color_selections;
@@ -146,16 +150,16 @@ struct ShowWorker
 		return "";
 	}
 
-	std::string findColor(IdString member_name)
+	std::string findColor(IdString member_ref)
 	{
 		for (auto &s : color_selections)
-			if (s.second.selected_member(module->name, member_name)) {
+			if (member_ref != IdString::Null && s.second.selected_member(module->name, member_ref)) {
 				return stringf("color=\"%s\", fontcolor=\"%s\"", s.first, s.first);
 			}
 
 		RTLIL::Const colorattr_value;
-		RTLIL::Cell *cell = module->cell(member_name);
-		RTLIL::Wire *wire = module->wire(member_name);
+		RTLIL::Cell *cell = member_ref != IdString::Null ? module->cell(member_ref) : nullptr;
+		RTLIL::Wire *wire = member_ref != IdString::Null ? module->wire(member_ref) : nullptr;
 
 		if (cell && cell->attributes.count(colorattr))
 			colorattr_value = cell->attributes.at(colorattr);
@@ -174,8 +178,11 @@ struct ShowWorker
 
 	const char *findLabel(std::string member_name)
 	{
+		bool is_id = (member_name.starts_with('$') || member_name.starts_with('\\')) &&
+				std::none_of(member_name.begin(), member_name.end(), [](char ch) { return (unsigned char)ch <= ' '; });
+		IdString member_ref = is_id ? design->twines().find(member_name) : IdString::Null;
 		for (auto &s : label_selections)
-			if (s.second.selected_member(module->name, member_name))
+			if (member_ref != IdString::Null && s.second.selected_member(module->name, member_ref))
 				return escape(s.first);
 		return escape(member_name, true);
 	}
@@ -421,6 +428,8 @@ struct ShowWorker
 		net_conn_map.clear();
 
 		fprintf(f, "digraph \"%s\" {\n", escape(module->name.str()));
+		if (pack)
+			fprintf(f, " subgraph \"cluster_1\" {");
 		if (!notitle)
 			fprintf(f, "label=\"%s\";\n", escape(module->name.str()));
 		fprintf(f, "rankdir=\"LR\";\n");
@@ -478,26 +487,29 @@ struct ShowWorker
 					out_ports.push_back(conn.first);
 			}
 
-			std::sort(in_ports.begin(), in_ports.end(), RTLIL::sort_by_id_str());
-			std::sort(out_ports.begin(), out_ports.end(), RTLIL::sort_by_id_str());
+			std::sort(in_ports.begin(), in_ports.end(), RTLIL::sort_by_id_str(design->twines()));
+			std::sort(out_ports.begin(), out_ports.end(), RTLIL::sort_by_id_str(design->twines()));
 
 			for (auto &p : in_ports) {
-				bool signed_suffix = genSignedLabels && cell->hasParam(p.str() + "_SIGNED")
-									 && cell->getParam(p.str() + "_SIGNED").as_bool();
+				std::string p_str = design->twines().str(p);
+				IdString signed_param = design->twines().find(p_str + "_SIGNED");
+				bool signed_suffix = genSignedLabels && signed_param != IdString::Null
+									 && cell->hasParam(signed_param)
+									 && cell->getParam(signed_param).as_bool();
 
-				in_label_pieces.push_back(stringf("<p%d> %s%s", id2num(p), escape(p.str()),
+				in_label_pieces.push_back(stringf("<p%d> %s%s", id2num(p), escape(p_str),
 										  signed_suffix ? "*" : ""));
 			}
 
 			for (auto &p : out_ports)
-				out_label_pieces.push_back(stringf("<p%d> %s", id2num(p), escape(p.str())));
+				out_label_pieces.push_back(stringf("<p%d> %s", id2num(p), escape(design->twines().str(p))));
 
 			std::string in_label = join_label_pieces(in_label_pieces);
 			std::string out_label = join_label_pieces(out_label_pieces);
 
 			std::string label_string = stringf("{{%s}|%s\\n%s|{%s}}", in_label,
 											   findLabel(cell->name.str()), escape(cell->type.str()),
-											   out_label.c_str());
+											   out_label);
 
 			std::string code;
 			for (auto &conn : cell->connections()) {
@@ -523,7 +535,7 @@ struct ShowWorker
 		{
 			RTLIL::Process *proc = it.second;
 
-			if (!design->selected_member(module->name, proc->name))
+			if (!design->selected_member(module->name, it.first))
 				continue;
 
 			std::set<RTLIL::SigSpec> input_signals, output_signals;
@@ -617,16 +629,17 @@ struct ShowWorker
 				fprintf(f, "%s:e -> %s:w [%s, %s];\n", it.first.c_str(), it2.first.c_str(), nextColor(it.second.color).c_str(), widthLabel(it2.second).c_str());
 		}
 
+		if (pack) fprintf(f, "}");
 		fprintf(f, "}\n");
 	}
 
-	ShowWorker(FILE *f, RTLIL::Design *design, std::vector<RTLIL::Design*> &libs, uint32_t colorSeed, bool genWidthLabels,
-			const std::string wireshape, bool genSignedLabels, bool stretchIO, bool enumerateIds, bool abbreviateIds, bool notitle, bool href,
+	ShowWorker(FILE *f, RTLIL::Design *design, std::vector<std::unique_ptr<RTLIL::Design>> &libs, uint32_t colorSeed, bool genWidthLabels,
+			const std::string wireshape, bool genSignedLabels, bool stretchIO, bool enumerateIds, bool abbreviateIds, bool notitle, bool href, bool pack,
 			const std::vector<std::pair<std::string, RTLIL::Selection>> &color_selections,
 			const std::vector<std::pair<std::string, RTLIL::Selection>> &label_selections, RTLIL::IdString colorattr) :
 			f(f), design(design), currentColor(colorSeed), genWidthLabels(genWidthLabels), wireshape(wireshape),
 			genSignedLabels(genSignedLabels), stretchIO(stretchIO), enumerateIds(enumerateIds), abbreviateIds(abbreviateIds),
-			notitle(notitle), href(href), color_selections(color_selections), label_selections(label_selections), colorattr(colorattr)
+			notitle(notitle), href(href), pack(pack), color_selections(color_selections), label_selections(label_selections), colorattr(colorattr)
 	{
 		ct.setup_internals();
 		ct.setup_internals_mem();
@@ -635,8 +648,8 @@ struct ShowWorker
 		ct.setup_stdcells_mem();
 		ct.setup_design(design);
 
-		for (auto lib : libs)
-			ct.setup_design(lib);
+		for (auto &lib : libs)
+			ct.setup_design(lib.get());
 
 		design->optimize();
 		page_counter = 0;
@@ -649,16 +662,22 @@ struct ShowWorker
 					continue;
 				} else
 				if (module->cells().size() == 0 && module->connections().empty() && module->processes.empty()) {
-					log("Skipping empty module %s.\n", module->name.unescape());
+					log("Skipping empty module %s.\n", module);
 					continue;
 				} else
-					log("Dumping module %s to page %d.\n", module->name.unescape(), ++page_counter);
+					log("Dumping module %s to page %d.\n", module, ++page_counter);
 			} else
-				log("Dumping selected parts of module %s to page %d.\n", module->name.unescape(), ++page_counter);
+				log("Dumping selected parts of module %s to page %d.\n", module, ++page_counter);
 			handle_module();
 		}
 	}
 };
+
+#ifdef _WIN32
+	#define MOVE_CMD "move"
+#else
+	#define MOVE_CMD "mv"
+#endif
 
 struct ShowPass : public Pass {
 	ShowPass() : Pass("show", "generate schematics using graphviz") { }
@@ -685,6 +704,13 @@ struct ShowPass : public Pass {
 		log("        Generate a graphics file in the specified format. Use 'dot' to just\n");
 		log("        generate a .dot file, or other <format> strings such as 'svg' or 'ps'\n");
 		log("        to generate files in other formats (this calls the 'dot' command).\n");
+		log("\n");
+		log("    -pack [col|row <count>]\n");
+		log("        Pack modules into one graph. Requires the Graphviz tools\n");
+		log("        'dot', 'gvpack', and 'neato'. Allows multiple modules in output.\n");
+		log("        By default, arrange modules in an automatically sized grid.\n");
+		log("        Use col <count> for <count> columns or row <count> for <count> rows.\n");
+		log("        The count must be positive.\n");
 		log("\n");
 		log("    -lib <verilog_or_rtlil_file>\n");
 		log("        Use the specified library file for determining whether cell ports are\n");
@@ -780,7 +806,7 @@ struct ShowPass : public Pass {
 		std::string viewer_exe;
 		std::string flag_wireshape = "diamond";
 		std::vector<std::string> libfiles;
-		std::vector<RTLIL::Design*> libs;
+		std::vector<std::unique_ptr<RTLIL::Design>> libs;
 		uint32_t colorSeed = 0;
 		bool flag_width = false;
 		bool flag_signed = false;
@@ -790,6 +816,8 @@ struct ShowPass : public Pass {
 		bool flag_abbreviate = true;
 		bool flag_notitle = false;
 		bool flag_href = false;
+		bool flag_pack = false;
+		std::string pack_array = "-array";
 		bool custom_prefix = false;
 		std::string background = "&";
 		RTLIL::IdString colorattr;
@@ -836,11 +864,27 @@ struct ShowPass : public Pass {
 				continue;
 			}
 			if (arg == "-colorattr" && argidx+1 < args.size()) {
-				colorattr = RTLIL::escape_id(args[++argidx]);
+				colorattr = design->twines().add(RTLIL::escape_id(args[++argidx]));
 				continue;
 			}
 			if (arg == "-format" && argidx+1 < args.size()) {
 				format = args[++argidx];
+				continue;
+			}
+			if (arg == "-pack") {
+				pack_array = "-array";
+				if (argidx+2 < args.size()) {
+					const auto &direction = args[argidx+1];
+					const auto &count_arg = args[argidx+2];
+					unsigned int count = 0;
+					auto result = std::from_chars(count_arg.data(), count_arg.data() + count_arg.size(), count);
+					if ((direction == "col" || direction == "row") && result.ec == std::errc() &&
+							result.ptr == count_arg.data() + count_arg.size() && count > 0) {
+						pack_array = stringf("-array%s%u", direction == "row" ? "_c" : "", count);
+						argidx += 2;
+					}
+				}
+				flag_pack = true;
 				continue;
 			}
 			if (arg == "-wireshape" && argidx+1 < args.size()) {
@@ -889,7 +933,12 @@ struct ShowPass : public Pass {
 		}
 		extra_args(args, argidx, design);
 
-		if (format != "ps" && format != "dot") {
+		#if !defined(YOSYS_ENABLE_SPAWN)
+			if (flag_pack)
+				log_cmd_error("The -pack option requires spawning external commands.\n");
+		#endif
+
+		if (!flag_pack && format != "ps" && format != "dot") {
 			int modcount = 0;
 			for (auto module : design->selected_modules()) {
 				if (module->get_blackbox_attribute())
@@ -909,9 +958,8 @@ struct ShowPass : public Pass {
 			yosys_input_files.insert(filename);
 			if (f.fail())
 				log_error("Can't open lib file `%s'.\n", filename);
-			RTLIL::Design *lib = new RTLIL::Design;
-			Frontend::frontend_call(lib, &f, filename, (filename.size() > 3 && filename.compare(filename.size()-3, std::string::npos, ".il") == 0 ? "rtlil" : "verilog"));
-			libs.push_back(lib);
+			auto &lib = libs.emplace_back(std::make_unique<RTLIL::Design>());
+			Frontend::frontend_call(lib.get(), &f, filename, (filename.size() > 3 && filename.compare(filename.size()-3, std::string::npos, ".il") == 0 ? "rtlil" : "verilog"));
 		}
 
 		if (libs.size() > 0)
@@ -924,29 +972,25 @@ struct ShowPass : public Pass {
 		FILE *f = fopen(dot_file.c_str(), "w");
 		if (custom_prefix)
 			yosys_output_files.insert(dot_file);
-		if (f == nullptr) {
-			for (auto lib : libs)
-				delete lib;
+		if (f == nullptr)
 			log_cmd_error("Can't open dot file `%s' for writing.\n", dot_file);
-		}
-		ShowWorker worker(f, design, libs, colorSeed, flag_width, flag_wireshape, flag_signed, flag_stretch, flag_enum, flag_abbreviate, flag_notitle, flag_href, color_selections, label_selections, colorattr);
+		ShowWorker worker(f, design, libs, colorSeed, flag_width, flag_wireshape, flag_signed, flag_stretch, flag_enum, flag_abbreviate, flag_notitle, flag_href, flag_pack, color_selections, label_selections, colorattr);
 		fclose(f);
-
-		for (auto lib : libs)
-			delete lib;
 
 		if (worker.page_counter == 0)
 			log_cmd_error("Nothing there to show.\n");
 
-		if (format != "dot" && !format.empty()) {
-			#ifdef _WIN32
-				// system()/cmd.exe does not understand single quotes on Windows.
-				#define DOT_CMD "dot -T%s \"%s\" > \"%s.new\" && move \"%s.new\" \"%s\""
-			#else
-				#define DOT_CMD "dot -T%s '%s' > '%s.new' && mv '%s.new' '%s'"
+		if (flag_pack) {
+			std::string cmd = stringf("dot -Grankdir=LR -Tdot \"%s\" | gvpack %s | neato -n2 -Tdot -o \"%s.new\" && %s \"%s.new\" \"%s\"", dot_file, pack_array, dot_file, MOVE_CMD, dot_file, dot_file);
+			log("Exec: %s\n", cmd);
+			#if defined(YOSYS_ENABLE_SPAWN)
+				if (run_command(cmd) != 0)
+					log_cmd_error("Shell command failed!\n");
 			#endif
-			std::string cmd = stringf(DOT_CMD, format, dot_file, out_file, out_file, out_file);
-			#undef DOT_CMD
+		}
+
+		if (format != "dot" && !format.empty()) {
+			std::string cmd = stringf("%s -T%s \"%s\" > \"%s.new\" && %s \"%s.new\" \"%s\"", flag_pack ? "neato -n2" : "dot", format, dot_file, out_file, MOVE_CMD, out_file, out_file);
 			log("Exec: %s\n", cmd);
 			#if defined(YOSYS_ENABLE_SPAWN)
 				if (run_command(cmd) != 0)

@@ -207,7 +207,7 @@ TEST_F(VerificImportTest, ExtNetsRouteInEveryInstanceOfASharedModule)
 	ConstEval ce(top);
 	for (auto [name, value] : {std::pair{"x1", 0}, {"x2", 1}, {"a", 1}})
 		ce.set(top->wire(RTLIL::escape_id(name)), Const(value, 1));
-	SigSpec y = {top->wire(ID(y2)), top->wire(ID(y1))};
+	SigSpec y = {top->wire("\\y2"), top->wire("\\y1")};
 	ASSERT_TRUE(ce.eval(y));
 	EXPECT_EQ(y.as_const(), Const(0b01, 2));
 }
@@ -215,11 +215,11 @@ TEST_F(VerificImportTest, ExtNetsRouteInEveryInstanceOfASharedModule)
 TEST_F(VerificImportTest, SvaContinueImportsTheRestOfTheModule)
 {
 	Design failed, continued;
-	// disable iff in a procedural assertion, which the SVA importer can't read in that context
+	// a bounded eventually, which the SVA importer doesn't support
 	const char *sv = "module top(input clk, rst, en, req, output reg ack);\n"
 			 "  always @(posedge clk) ack <= req;\n"
 			 "  always @(posedge clk) if (en) begin\n"
-			 "    gated: assert property (disable iff (rst) req |=> ack);\n"
+			 "    gated: assert property (req |-> s_eventually [1:2] ack);\n"
 			 "  end\n"
 			 "  plain: assert property (@(posedge clk) req |=> ack);\n"
 			 "endmodule\n";

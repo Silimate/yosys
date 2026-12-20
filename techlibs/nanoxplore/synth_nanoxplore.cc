@@ -34,6 +34,24 @@ struct SynthNanoXplorePass : public ScriptPass
 	void on_register() override
 	{
 		RTLIL::constpad["synth_nanoxplore.abc9.W"] = "300";
+
+		target_register.emplace("nanoxplore", Target{
+			"NanoXplore",
+			{
+				{"medium", {
+					"NG-Medium",
+					{"+/nanoxplore/cells_sim.v", "+/nanoxplore/cells_sim_m.v", "+/nanoxplore/cells_bb_m.v"}
+				}},
+				{"large", {
+					"NG-Large",
+					{"+/nanoxplore/cells_sim.v", "+/nanoxplore/cells_sim_l.v", "+/nanoxplore/cells_bb_l.v"}
+				}},
+				{"ultra", {
+					"NG-Ultra",
+					{"+/nanoxplore/cells_sim.v", "+/nanoxplore/cells_sim_u.v", "+/nanoxplore/cells_bb_u.v"}
+				}}
+			}
+		});
 	}
 
 	void help() override
@@ -244,7 +262,7 @@ struct SynthNanoXplorePass : public ScriptPass
 
 		if (check_label("begin"))
 		{
-			run("read_verilog -lib -specify +/nanoxplore/cells_sim.v +/nanoxplore/cells_sim" + postfix + ".v +/nanoxplore/cells_bb.v +/nanoxplore/cells_bb" + postfix + ".v");
+			run("read_verilog -lib -specify -DTIMING=1 +/nanoxplore/cells_sim.v +/nanoxplore/cells_sim" + postfix + ".v +/nanoxplore/cells_bb.v +/nanoxplore/cells_bb" + postfix + ".v");
 			run("techmap -map +/nanoxplore/cells_wrap.v");
 			run("techmap -map +/nanoxplore/cells_wrap" + postfix + ".v");
 			run(stringf("hierarchy -check %s", help_mode ? "-top <top>" : top_opt));

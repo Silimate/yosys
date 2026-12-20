@@ -106,14 +106,14 @@ struct SplitcellsWorker
 				SigBit bit(sig[i]);
 				if (!bit_drivers_db.count(bit)) continue;
 				bit_users_db[bit].insert(tuple<IdString,IdString,int>(wire->name,
-						IdString(), i-std::get<2>(bit_drivers_db[bit])));
+						IdString::Null, i-std::get<2>(bit_drivers_db[bit])));
 			}
 		}
 	}
 
 	int split(Cell *cell, const std::string &format, int limit, bool blast = false, const RtlBindShapes *shapes = nullptr)
 	{
-		if (cell->type.in("$and", "$mux", "$not", "$or", "$pmux", "$xnor", "$xor"))
+		if (cell->type.in(ID($and), ID($mux), ID($not), ID($or), ID($pmux), ID($xnor), ID($xor)))
 		{
 			SigSpec outsig = sigmap(cell->getPort(ID::Y));
 			if (GetSize(outsig) <= 1) return 0;
@@ -133,7 +133,7 @@ struct SplitcellsWorker
 			}
 			if (GetSize(slices) <= 1) return 0;
 			if (limit != -1 && GetSize(slices) > limit) { // skip if number of slices is above limit
-				log_debug("Skipping %s cell %s/%s with high slice count %d.\n", log_id(cell->type), log_id(module), log_id(cell), GetSize(slices));
+				log_debug("Skipping %s cell %s/%s with high slice count %d.\n", cell->type.unescape(), module, cell, GetSize(slices));
 				return 0;
 			}
 			slices.push_back(GetSize(outsig));
@@ -145,9 +145,10 @@ struct SplitcellsWorker
 				int slice_msb = slices[i]-1;
 				int slice_lsb = slices[i-1];
 
-				IdString slice_name = module->uniquify(cell->name.str() + (slice_msb == slice_lsb ?
+				std::string s = cell->name.str() + (slice_msb == slice_lsb ?
 						stringf("%c%d%c", format[0], slice_lsb, format[1]) :
-						stringf("%c%d%c%d%c", format[0], slice_msb, format[2], slice_lsb, format[1])));
+						stringf("%c%d%c%d%c", format[0], slice_msb, format[2], slice_lsb, format[1]));
+				IdString slice_name = module->uniquify(std::move(s));
 
 				Cell *slice = slice_template.add(module, slice_name, cell); // SILIMATE
 
@@ -177,15 +178,15 @@ struct SplitcellsWorker
 				if (slice->hasParam(ID::WIDTH))
 					slice->setParam(ID::WIDTH, GetSize(slice->getPort(ID::Y)));
 
-				log_debug("  slice %d: %s => %s\n", i, slice_name, log_signal(slice->getPort(ID::Y)));
+				log_debug("  slice %d: %s => %s\n", i, module->twines().str(slice_name), log_signal(slice->getPort(ID::Y)));
 			}
 
 			module->remove(cell);
 			return GetSize(slices)-1;
 		}
 
-		if (cell->type.in("$ff", "$dff", "$dffe", "$dffsr", "$dffsre", "$adff", "$adffe", "$aldff", "$aldffe",
-				"$sdff", "$sdffce", "$sdffe", "$dlatch", "$dlatchsr", "$adlatch"))
+		if (cell->type.in(ID($ff), ID($dff), ID($dffe), ID($dffsr), ID($dffsre), ID($adff), ID($adffe), ID($aldff), ID($aldffe),
+				ID($sdff), ID($sdffce), ID($sdffe), ID($dlatch), ID($dlatchsr), ID($adlatch)))
 		{
 			auto splitports = {ID::D, ID::Q, ID::AD, ID::SET, ID::CLR};
 			auto splitparams = {ID::ARST_VALUE, ID::SRST_VALUE};
@@ -205,7 +206,7 @@ struct SplitcellsWorker
 
 			if (GetSize(slices) <= 1) return 0;
 			if (limit != -1 && GetSize(slices) > limit) { // skip if number of slices is above limit
-				log_debug("Skipping %s cell %s/%s with high slice count %d.\n", log_id(cell->type), log_id(module), log_id(cell), GetSize(slices));
+				log_debug("Skipping %s cell %s/%s with high slice count %d.\n", cell->type.unescape(), module, cell, GetSize(slices));
 				return 0;
 			}
 			slices.push_back(GetSize(outsig));
@@ -246,7 +247,7 @@ struct SplitcellsWorker
 				// Add RTL bind attribute to the slice from a wide cell, read from the cell's rather than a copy
 				slice_rtl_bind_attr(cell->attributes, slice->attributes, GetSize(cell->getPort(ID::Q)), slice_lsb, slice_msb); // SILIMATE
 
-				log_debug("  slice %d: %s => %s\n", i, slice_name.unescape(), log_signal(slice->getPort(ID::Q)));
+				log_debug("  slice %d: %s => %s\n", i, module->twines().unescaped_str(slice_name), log_signal(slice->getPort(ID::Q)));
 			}
 
 			IdString cell_name = cell->name; // SILIMATE

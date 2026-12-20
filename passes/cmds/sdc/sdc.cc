@@ -1,9 +1,7 @@
 #include "kernel/yosys_config.h"
 #ifdef YOSYS_ENABLE_TCL
 
-#include "kernel/register.h"
-#include "kernel/rtlil.h"
-#include "kernel/log.h"
+#include "kernel/yosys.h"
 #include <tcl.h>
 #include <list>
 #include <optional>
@@ -159,7 +157,7 @@ struct SdcObjects {
 			design_cells.push_back(std::make_pair(path, cell));
 			for (auto& pin : cell->connections()) {
 				IdString pin_name = pin.first;
-				std::string pin_name_sdc = path + "/" + pin.first.str().substr(1);
+				std::string pin_name_sdc = path + "/" + design->twines().unescaped_str(pin.first);
 				design_pins.push_back(std::make_pair(pin_name_sdc, std::make_pair(cell, pin_name)));
 			}
 			if (auto sub_mod = mod->design->module(cell->type)) {
@@ -177,9 +175,9 @@ struct SdcObjects {
 			RTLIL::Wire *wire = top->wire(port);
 			if (!wire) {
 				// This should not be possible. See https://github.com/YosysHQ/yosys/pull/5594#issue-3791198573
-				log_error("Port %s doesn't exist\n", port.unescape());
+				log_error("Port %s doesn't exist\n", PooledName(design, port).unescape());
 			}
-			design_ports.push_back(std::make_pair(port.str().substr(1), wire));
+			design_ports.push_back(std::make_pair(design->twines().unescaped_str(port), wire));
 		}
 	}
 	// SILIMATE: list every object at every instance path only for the queries that match
@@ -228,48 +226,48 @@ struct SdcObjects {
 		constrained_nets.sort();
 		// log("Design ports:\n");
 		// for (auto name : design_ports) {
-		// 	log("\t%s\n", name.c_str());
+		// 	log("\t%s\n", name);
 		// }
 		// log("Design cells:\n");
 		// for (auto [name, cell] : design_cells) {
 		// 	(void)cell;
-		// 	log("\t%s\n", name.c_str());
+		// 	log("\t%s\n", name);
 		// }
 		// log("Design pins:\n");
 		// for (auto [name, pin] : design_pins) {
 		// 	(void)pin;
-		// 	log("\t%s\n", name.c_str());
+		// 	log("\t%s\n", name);
 		// }
 		// log("Design nets:\n");
 		// for (auto [name, net] : design_nets) {
 		// 	(void)net;
-		// 	log("\t%s\n", name.c_str());
+		// 	log("\t%s\n", name);
 		// }
 		// log("\n");
 		log("Constrained ports:\n");
 		for (auto [ref, bits] : constrained_ports) {
 			auto [name, port] = ref;
 			(void)port;
-			log("\t%s\n", name.c_str());
+			log("\t%s\n", name);
 			bits.dump();
 		}
 		log("Constrained cells:\n");
 		for (auto& [name, cell] : constrained_cells) {
 			(void)cell;
-			log("\t%s\n", name.c_str());
+			log("\t%s\n", name);
 		}
 		log("Constrained pins:\n");
 		for (auto& [ref, bits] : constrained_pins) {
 			auto [name, pin] = ref;
 			(void)pin;
-			log("\t%s\n", name.c_str());
+			log("\t%s\n", name);
 			bits.dump();
 		}
 		log("Constrained nets:\n");
 		for (auto& [ref, bits] : constrained_nets) {
 			auto [name, net] = ref;
 			(void)net;
-			log("\t%s\n", name.c_str());
+			log("\t%s\n", name);
 			bits.dump();
 		}
 		log("\n");
@@ -303,7 +301,7 @@ struct SdcObjects {
 				Module* type = design->module(cell->type);
 				if (type && !type->get_blackbox_attribute(true)) {
 					cell->set_bool_attribute(ID::keep_hierarchy);
-					log("Keeping %s.%s: the SDC names its pin %s.\n", log_id(cell->module), log_id(cell), ref.first);
+					log("Keeping %s.%s: the SDC names its pin %s.\n", cell->module, cell, ref.first);
 				}
 			}
 			for (auto& [ref, _] : objects->constrained_nets) {
@@ -327,7 +325,7 @@ struct SdcObjects {
 		dict<SigBit, State> tied;
 		for (auto& [wire, bits, value] : logic_constants) {
 			if (!wire->port_input || wire->port_output) {
-				log_warning("set_logic on %s skipped: only input ports can be tied.\n", log_id(wire));
+				log_warning("set_logic on %s skipped: only input ports can be tied.\n", wire);
 				continue;
 			}
 			// The SDC numbers bits as the HDL declares them ([7:4], [0:3]), not by RTLIL offset
@@ -339,7 +337,7 @@ struct SdcObjects {
 				if (bits.bits[idx]) {
 					int offset = wire->from_hdl_index(idx);
 					if (offset == INT_MIN)
-						log_warning("set_logic on %s[%zu] skipped: no such bit.\n", log_id(wire), idx);
+						log_warning("set_logic on %s[%zu] skipped: no such bit.\n", wire, idx);
 					else
 						offsets.push_back(offset);
 				}
@@ -349,7 +347,7 @@ struct SdcObjects {
 		if (tied.empty())
 			return;
 		if (!top->processes.empty())
-			log_warning("Module %s has processes, which keep reading the tied ports; run proc first.\n", log_id(top));
+			log_warning("Module %s has processes, which keep reading the tied ports; run proc first.\n", top);
 		auto tie = [&](const SigSpec& sig) {
 			SigSpec out;
 			for (auto bit : sig)
@@ -407,7 +405,7 @@ static std::pair<bool, BitSelection> matches(std::string name, const std::string
 		for (auto c : bit_selector)
 			if (!std::isdigit(c))
 				log_error("Unsupported bit selector %s in SDC pattern %s\n",
-							bit_selector.c_str(), pat.c_str());
+							bit_selector, pat);
 		bit_idx = std::stoi(bit_selector);
 
 	}
@@ -518,7 +516,7 @@ static size_t get_node_count(Tcl_Interp* interp) {
 	std::string idx(idx_raw);
 	for (auto c : idx)
 		if (!std::isdigit(c))
-			log_error("sdc_call_index non-numeric value %s\n", idx.c_str());
+			log_error("sdc_call_index non-numeric value %s\n", idx);
 	return std::stoi(idx);
 }
 
@@ -634,20 +632,21 @@ find_matching(U objects, const MatchConfig& config, const std::vector<std::strin
 			}
 		}
 		if (!found)
-			log_warning("No matches in design for %s %s\n", obj_type, pat.c_str());
+			log_warning("No matches in design for %s %s\n", obj_type, pat);
 	}
 	return resolved;
 }
 
 // SILIMATE: the public id an SDC name stands for, if any: sniff_module skips $ names, and no id
-// is empty or holds a space or control character (IdString would stop the pass on one)
-static std::optional<IdString> sdc_id(const std::string& name) {
+// is empty or holds a space or control character (looking one up would stop the pass)
+static std::optional<IdString> sdc_id(Design* design, const std::string& name) {
 	if (name.empty())
 		return std::nullopt;
 	for (char ch : name)
 		if ((unsigned)ch <= (unsigned)' ')
 			return std::nullopt;
-	return IdString("\\" + name);
+	IdString id = design->twines().find("\\" + name);
+	return id.empty() ? std::nullopt : std::optional(id);
 }
 
 // SILIMATE: each (module, offset) an instance path from the top reaches in path. From mod at
@@ -658,7 +657,7 @@ static void path_ends(Design* design, Module* mod, const std::string& path, size
 		return; // reached by another split of the path
 	ends.push_back({mod, from});
 	for (size_t s = path.find('/', from); s != std::string::npos; s = path.find('/', s + 1)) {
-		auto id = sdc_id(path.substr(from, s - from));
+		auto id = sdc_id(design, path.substr(from, s - from));
 		Cell* cell = id ? mod->cell(*id) : nullptr;
 		if (Module* sub = cell ? design->module(cell->type) : nullptr)
 			path_ends(design, sub, path, s + 1, ends);
@@ -667,14 +666,14 @@ static void path_ends(Design* design, Module* mod, const std::string& path, size
 
 // SILIMATE: the net, and the pins (of any cell), that path names from an end (mod, from)
 static void objects_at(Module* mod, const std::string& path, size_t from, std::vector<Wire*>& found) {
-	auto id = sdc_id(path.substr(from));
+	auto id = sdc_id(mod->design, path.substr(from));
 	if (Wire* wire = id ? mod->wire(*id) : nullptr)
 		found.push_back(wire);
 }
 static void objects_at(Module* mod, const std::string& path, size_t from, std::vector<SdcObjects::CellPin>& found) {
 	for (size_t s = path.find('/', from); s != std::string::npos; s = path.find('/', s + 1)) {
-		auto cell_id = sdc_id(path.substr(from, s - from));
-		auto port_id = sdc_id(path.substr(s + 1));
+		auto cell_id = sdc_id(mod->design, path.substr(from, s - from));
+		auto port_id = sdc_id(mod->design, path.substr(s + 1));
 		Cell* cell = cell_id && port_id ? mod->cell(*cell_id) : nullptr;
 		if (cell && cell->hasPort(*port_id))
 			found.push_back(std::make_pair(cell, *port_id));
@@ -714,7 +713,7 @@ struct TclOpts {
 		if (expected == arg) {
 			if (!std::find_if(legals.begin(), legals.end(),
 					[&opt_name](const char* str) { return opt_name == str; }))
-				log_cmd_error("Illegal argument %s for %s.\n", expected.c_str(), name);
+				log_cmd_error("Illegal argument %s for %s.\n", expected, name);
 			return true;
 		}
 		return false;
@@ -995,6 +994,9 @@ public:
 
 // Also see TclPass
 struct SdcPass : public Pass {
+	SdcPass() : Pass("sdc", "Read an SDC file") {
+		internal();
+	}
 	void help() override
 	{
 		//   |---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|
@@ -1030,7 +1032,6 @@ struct SdcPass : public Pass {
 		log("        reads. Can be given more than once.\n");
 		log("\n");
 	}
-	SdcPass() : Pass("sdc", "Read an SDC file") { }
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override {
 		log_header(design, "Executing SDC pass.\n");
 		log_experimental("sdc");
@@ -1094,7 +1095,7 @@ struct SdcPass : public Pass {
 			log_cmd_error("SDC interpreter returned an error in stub preamble file: %s\n", Tcl_GetStringResult(interp));
 		for (auto path : stubs_paths)
 			if (Tcl_EvalFile(interp, path.c_str()) != TCL_OK)
-				log_cmd_error("SDC interpreter returned an error in OpenSTA stub file %s: %s\n", path.c_str(), Tcl_GetStringResult(interp));
+				log_cmd_error("SDC interpreter returned an error in OpenSTA stub file %s: %s\n", path, Tcl_GetStringResult(interp));
 		// SILIMATE: after the stubs, so a stub file cannot shadow them
 		if (constants_mode)
 			for (auto cmd : {"set_logic_zero", "set_logic_one"})

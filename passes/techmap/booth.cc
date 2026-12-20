@@ -69,6 +69,7 @@ struct BoothPassWorker {
 	RTLIL::Cell *cell = nullptr;
 	SigMap sigmap;
 	int booth_counter;
+	int cpa_id = 0;
 	bool lowpower = false;
 	bool mapped_cpa = false;
 
@@ -190,7 +191,7 @@ struct BoothPassWorker {
 		cor_o = module->AndGate(NEW_ID2_SUFFIX(name), pp1_nor_pp0, cori_i); // SILIMATE: Improve the naming
 	}
 
-	void BuildBitwiseFa(Module *mod, std::string name, const SigSpec &sig_a, const SigSpec &sig_b,
+	void BuildBitwiseFa(Module *mod, IdString name, const SigSpec &sig_a, const SigSpec &sig_b,
 			    const SigSpec &sig_c, const SigSpec &sig_x, const SigSpec &sig_y,
 			    const std::string &src = "")
 	{
@@ -204,7 +205,7 @@ struct BoothPassWorker {
 		log_assert(sig_a.size() == sig_y.size());
 
 		for (int i = 0; i < sig_a.size(); i++)
-			mod->addFa(mod->uniquify(stringf("%s[%d]", name, i)), sig_a[i], sig_b[i], // SILIMATE: Improve the naming
+			mod->addFa(mod->uniquify(stringf("%s[%d]", mod->twines().str(name), i)), sig_a[i], sig_b[i], // SILIMATE: Improve the naming
 				   sig_c[i], sig_x[i], sig_y[i], src);
 	}
 
@@ -460,7 +461,7 @@ struct BoothPassWorker {
 		for (auto pp_row : aligned_pp) {
 			printf("PP_%d \t", pp_ix);
 			for (unsigned i = 0; i < pp_row.size(); i++)
-				printf("[%d] %s ", i, pp_row[i] == nullptr ? " 0 " : pp_row[i]->name.c_str());
+				printf("[%d] %s ", i, pp_row[i] == nullptr ? " 0 " : pp_row[i]->name.str().c_str());
 			printf("\n");
 			pp_ix++;
 		}
@@ -484,11 +485,11 @@ struct BoothPassWorker {
 			for (auto pp_wire : get<0>(pp)) {
 				RTLIL::IdString wire_name = pp_wire->name;
 
-				printf(" [%d]:%s ", ix, wire_name.c_str());
+				printf(" [%d]:%s ", ix, module->twines().str(wire_name).c_str());
 				ix++;
 			}
 			printf("\n");
-			printf("\tSign bit to add in: %s\n", sign_bit->name.c_str());
+			printf("\tSign bit to add in: %s\n", sign_bit->name.str().c_str());
 
 			pp_ix++;
 		}
@@ -501,30 +502,30 @@ struct BoothPassWorker {
 			printf("CSA Tree column %d\n", i);
 			int ix = 0;
 			for (auto csa_elem : csa_tree) {
-				printf("\tCell %d  %s type %s\n", ix, csa_elem->name.c_str(), csa_elem->type.c_str());
+				printf("\tCell %d  %s type %s\n", ix, csa_elem->name.str().c_str(), csa_elem->type.str().c_str());
 				if (csa_elem->getPort(ID::A) == State::S0)
 					printf("\tA set to constant 0\n");
 				else if (csa_elem->getPort(ID::A) == State::S1)
 					printf("\tA set to constant 1\n");
 				else
-					printf("\tA driven by %s\n", csa_elem->getPort(ID::A).as_wire()->name.c_str());
+					printf("\tA driven by %s\n", csa_elem->getPort(ID::A).as_wire()->name.str().c_str());
 
 				if (csa_elem->getPort(ID::B) == State::S0)
 					printf("\tB set to constant 0\n");
 				else if (csa_elem->getPort(ID::B) == State::S1)
 					printf("\tB set to constant 1\n");
 				else
-					printf("\tB driven by %s\n", csa_elem->getPort(ID::B).as_wire()->name.c_str());
+					printf("\tB driven by %s\n", csa_elem->getPort(ID::B).as_wire()->name.str().c_str());
 
 				if (csa_elem->getPort(ID::C) == State::S0)
 					printf("\tC set to constant 0\n");
 				else if (csa_elem->getPort(ID::C) == State::S1)
 					printf("\tC set to constant 1\n");
 				else
-					printf("\tC driven by %s\n", csa_elem->getPort(ID::C).as_wire()->name.c_str());
+					printf("\tC driven by %s\n", csa_elem->getPort(ID::C).as_wire()->name.str().c_str());
 
-				printf("Carry out: %s\n", csa_elem->getPort(ID::X).as_wire()->name.c_str());
-				printf("Sum out: %s\n", csa_elem->getPort(ID::Y).as_wire()->name.c_str());
+				printf("Carry out: %s\n", csa_elem->getPort(ID::X).as_wire()->name.str().c_str());
+				printf("Sum out: %s\n", csa_elem->getPort(ID::Y).as_wire()->name.str().c_str());
 
 				ix++;
 			}
@@ -664,7 +665,6 @@ struct BoothPassWorker {
 	*/
 	void BuildCPA(RTLIL::Module *module, SigSpec s_vec, SigSpec c_vec, SigSpec result)
 	{
-		static int cpa_id;
 		cpa_id++;
 
 		log_assert(c_vec.size() == s_vec.size());
@@ -1059,7 +1059,7 @@ struct BoothPassWorker {
 		// 1st row exception: two localized inverters due to sign extension structure
 		SigBit d08_inv = module->NotGate(NEW_ID2_SUFFIX("bfa_0_exc_inv1"), PPij[(0 * dec_count) + dec_count - 1]); // SILIMATE: Improve the naming
 		SigBit d18_inv = module->NotGate(NEW_ID2_SUFFIX("bfa_0_exc_inv2"), PPij[(1 * dec_count) + dec_count - 1]); // SILIMATE: Improve the naming
-		BuildBitwiseFa(module, NEW_ID2_SUFFIX("fa_row_0").str(), // SILIMATE: Improve the naming
+		BuildBitwiseFa(module, NEW_ID2_SUFFIX("fa_row_0"), // SILIMATE: Improve the naming
 			/* A */ {State::S0, d08_inv, PPij[(0 * dec_count) + x_sz], PPij.extract((0 * dec_count) + 2, x_sz - 1)},
 			/* B */ {State::S1, d18_inv, PPij.extract((1 * dec_count), x_sz)},
 			/* C */ fa_carry[0].extract(1, x_sz + 2),
@@ -1075,7 +1075,7 @@ struct BoothPassWorker {
 			SigBit d_inv = module->NotGate(NEW_ID2_SUFFIX(stringf("bfa_se_inv_%d_L", fa_row_ix)), // SILIMATE: Improve the naming
 						       PPij[((fa_row_ix + 1) * dec_count) + dec_count - 1]);
 
-			BuildBitwiseFa(module, NEW_ID2_SUFFIX(stringf("fa_row_%d", fa_row_ix)).str(), // SILIMATE: Improve the naming
+			BuildBitwiseFa(module, NEW_ID2_SUFFIX(stringf("fa_row_%d", fa_row_ix)), // SILIMATE: Improve the naming
 				/* A */	{State::S0, fa_carry[fa_row_ix - 1][fa_count - 1], fa_sum[fa_row_ix - 1].extract(2, x_sz + 2)},
 				/* B */ {State::S1, d_inv, PPij.extract((fa_row_ix + 1) * dec_count, x_sz), State::S0, State::S0},
 
