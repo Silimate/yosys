@@ -1,12 +1,16 @@
-read_slang --top top <<EOT
-module top(anyseq_value, anyconst_value, allseq_value, allconst_value, undriven);
-    (* anyseq *) output wire anyseq_value;
-    (* anyconst *) output wire anyconst_value;
-    (* allseq *) output wire allseq_value;
-    (* allconst *) output wire allconst_value;
-    output wire undriven;
-
-endmodule
+# SILIMATE: RTLIL in place of read_slang, which our default build leaves out
+read_rtlil <<EOT
+module \top
+  attribute \anyseq 1
+  wire output 1 \anyseq_value
+  attribute \anyconst 1
+  wire output 2 \anyconst_value
+  attribute \allseq 1
+  wire output 3 \allseq_value
+  attribute \allconst 1
+  wire output 4 \allconst_value
+  wire output 5 \undriven
+end
 EOT
 
 select -assert-count 1 a:anyseq
