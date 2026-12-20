@@ -34,6 +34,15 @@ struct SynthAnalogDevicesPass : public ScriptPass
 	{
 		RTLIL::constpad["synth_analogdevices.abc9.W"] = "300"; // Number with which ABC will map a 6-input gate
 								    // to one LUT6 (instead of a LUT5 + LUT2)
+		target_register.emplace("analogdevices", Target{
+			"Analog Devices",
+			{
+				{"", { // default
+					"",
+					{"+/analogdevices/cells_sim.v"}
+				}}
+			}
+		});
 	}
 
 	void help() override
@@ -258,8 +267,8 @@ struct SynthAnalogDevicesPass : public ScriptPass
 	void script() override
 	{
 		if (check_label("begin")) {
-			run(stringf("read_verilog -lib -specify %s +/analogdevices/cells_sim.v", tech_param));
-			run(stringf("hierarchy -check %s", top_opt.c_str()));
+			run(stringf("read_verilog -lib -specify -DTIMING=1 %s +/analogdevices/cells_sim.v", tech_param));
+			run(stringf("hierarchy -check %s", top_opt));
 		}
 
 		if (check_label("prepare")) {
@@ -443,13 +452,13 @@ struct SynthAnalogDevicesPass : public ScriptPass
 				run("check");
 				run("flatten");
 			}
-			run("read_verilog -icells -lib -specify +/analogdevices/abc9_model.v");
+			run("read_verilog -icells -lib -specify -DTIMING=1 +/analogdevices/abc9_model.v");
 			std::string abc9_opts;
 			std::string k = "synth_analogdevices.abc9.W";
 			if (active_design && active_design->scratchpad.count(k))
-				abc9_opts += stringf(" -W %s", active_design->scratchpad_get_string(k).c_str());
+				abc9_opts += stringf(" -W %s", active_design->scratchpad_get_string(k));
 			else {
-				abc9_opts += stringf(" -W %s", RTLIL::constpad.at("synth_analogdevices.abc9.W").c_str());
+				abc9_opts += stringf(" -W %s", RTLIL::constpad.at("synth_analogdevices.abc9.W"));
 			}
 			if (nowidelut)
 				abc9_opts += stringf(" -maxlut 6");
@@ -483,7 +492,7 @@ struct SynthAnalogDevicesPass : public ScriptPass
 		if (check_label("edif")) {
 			if (!edif_file.empty() || help_mode) {
 				run("delete t:$assert t:$scopeinfo");
-				run(stringf("write_edif %s", edif_file.c_str()));
+				run(stringf("write_edif %s", edif_file));
 			}
 		}
 	}

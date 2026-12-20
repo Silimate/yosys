@@ -1,0 +1,49 @@
+# Parameters and attributes of the map file's cells have names of their own in
+# the map design, which must still match the same names in the user's design.
+read_verilog <<EOT
+(* blackbox *) module GATE #(parameter STRENGTH = 1) (input A, output Y); endmodule
+module pat(input a, output y);
+  wire t;
+  GATE #(.STRENGTH(2)) g1(.A(a), .Y(t));
+  GATE #(.STRENGTH(3)) g2(.A(t), .Y(y));
+endmodule
+(* blackbox *) module BUFG (input A, output Y); endmodule
+module kind(input a, output y); (* grade = "x" *) BUFG g(.A(a), .Y(y)); endmodule
+EOT
+delete =GATE =BUFG
+design -stash cellmap
+
+read_verilog <<EOT
+(* blackbox *) module GATE #(parameter STRENGTH = 1) (input A, output Y); endmodule
+(* blackbox *) module BUFG (input A, output Y); endmodule
+module padding; wire q1, q2, q3, q4, q5, q6, q7, q8, q9; endmodule
+module main(input i, output o1, o2);
+  wire w1, w2;
+  GATE #(.STRENGTH(2)) u1(.A(i), .Y(w1));
+  GATE #(.STRENGTH(3)) v1(.A(w1), .Y(o1));
+  GATE #(.STRENGTH(7)) u2(.A(i), .Y(w2));
+  GATE #(.STRENGTH(3)) v2(.A(w2), .Y(o2));
+endmodule
+module attrs(input i, output o1, o2);
+  (* grade = "x" *) BUFG u(.A(i), .Y(o1));
+  (* grade = "z" *) BUFG v(.A(i), .Y(o2));
+endmodule
+EOT
+design -save input
+
+# only the pair with the pattern's parameters matches
+extract -map %cellmap main
+select -assert-count 1 main/t:pat
+select -assert-count 2 main/t:GATE
+
+# both pairs match once the parameter is ignored
+design -load input
+extract -ignore_param GATE STRENGTH -map %cellmap main
+select -assert-count 2 main/t:pat
+select -assert-none main/t:GATE
+
+# only the cell with the pattern's attribute matches
+design -load input
+extract -cell_attr grade -map %cellmap attrs
+select -assert-count 1 attrs/t:kind
+select -assert-count 1 attrs/t:BUFG

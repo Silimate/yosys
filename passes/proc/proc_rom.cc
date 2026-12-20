@@ -152,8 +152,8 @@ struct RomWorker
 		}
 
 		// Ok, let's do it.
-		SigSpec rdata = module->addWire(module->uniquify(proc_name.str() + "_rom_rdata"), GetSize(lhs)); // SILIMATE: Improve the naming
-		Mem mem(module, module->uniquify(proc_name.str() + "_rom"), GetSize(lhs), 0, 1 << abits); // SILIMATE: Improve the naming
+		SigSpec rdata = module->addWire(module->uniquify(module->twines().str(proc_name) + "_rom_rdata"), GetSize(lhs)); // SILIMATE: Improve the naming
+		Mem mem(module, module->uniquify(module->twines().str(proc_name) + "_rom"), GetSize(lhs), 0, 1 << abits); // SILIMATE: Improve the naming
 		mem.attributes = sw->attributes;
 
 		Const::Builder builder(mem.size * GetSize(lhs));

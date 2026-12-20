@@ -22,6 +22,7 @@
 
 #include "kernel/yosys.h"
 #include "kernel/ffinit.h"
+#include "kernel/twine.h"
 
 YOSYS_NAMESPACE_BEGIN
 
@@ -210,6 +211,9 @@ struct FfData : FfTypeData {
 		pol_set = false;
 	}
 
+	FfData(Module *module, FfInitVals *initvals, TwineSpec &&name)
+			: FfData(module, initvals, module->twines().add(std::move(name))) {}
+
 	FfData(FfInitVals *initvals, Cell *cell_);
 
 	// Returns a FF identical to this one, but only keeping bit indices from the argument.
@@ -240,6 +244,9 @@ struct FfData : FfTypeData {
 	}
 
 	Cell *emit();
+
+	// true if emit() turns this FF into a const driver
+	bool emits_const_driver() const;
 
 	// Removes init attribute from the Q output, but keeps val_init unchanged.
 	// It will be automatically reattached on emit.  Use this before changing sig_q.

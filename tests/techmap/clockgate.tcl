@@ -104,6 +104,10 @@ select -assert-count 1 t:\\pdk_icg
 
 design -reset
 read_liberty c*ckgate.lib
+# Override only the in-memory small-cell models, not the shared Liberty file.
+read_verilog -overwrite clockgate_icg.v
+yosys proc
+opt
 design -save map
 foreach mod {dffe_00 dffe_01 dffe_10 dffe_11} {
     design -load before
@@ -282,3 +286,48 @@ foreach mod {sdffe_pp sdffe_nn sdffe_two_rst sdffce sdffe_neg} {
             -pos pdk_icg ce:clkin:clkout -neg pdk_icg_neg ce:clkin:clkout
     }
 }
+# SDFFE tests
+foreach mod {sdffe_00 sdffe_01 sdffe_10 sdffe_11 sdffe_wide sdffe_separate_reset} {
+    design -load before
+    hierarchy -top $mod
+    read_liberty -lib c*ckgate.lib
+    equiv_opt -assert -map %map -multiclock clockgate -liberty c*ckgate.lib
+    design -load postopt
+    design -copy-to sdffe_final $mod
+}
+
+design -load sdffe_final
+
+# falling-edge SDFFEs use neg_small, and rising-edge SDFFEs use pos_small for icg
+select -module sdffe_00 -assert-count 1 t:neg_small
+select -module sdffe_00 -assert-count 0 t:pos_small
+select -module sdffe_01 -assert-count 1 t:neg_small
+select -module sdffe_01 -assert-count 0 t:pos_small
+select -module sdffe_10 -assert-count 1 t:pos_small
+select -module sdffe_10 -assert-count 0 t:neg_small
+select -module sdffe_11 -assert-count 1 t:pos_small
+select -module sdffe_11 -assert-count 0 t:neg_small
+
+# all kinds of sdffes keep reset and lose their individual enables
+select -module sdffe_00 -assert-count 1 {t:$sdff}
+select -module sdffe_00 -assert-count 0 {t:$sdffe}
+select -module sdffe_01 -assert-count 1 {t:$sdff}
+select -module sdffe_01 -assert-count 0 {t:$sdffe}
+select -module sdffe_10 -assert-count 1 {t:$sdff}
+select -module sdffe_10 -assert-count 0 {t:$sdffe}
+select -module sdffe_11 -assert-count 1 {t:$sdff}
+select -module sdffe_11 -assert-count 0 {t:$sdffe}
+
+# the four-bit register needs one ICG and one vector SDFF
+select -module sdffe_wide -assert-count 1 t:pos_small
+select -module sdffe_wide -assert-count 0 t:neg_small
+select -module sdffe_wide -assert-count 1 {t:$sdff}
+select -module sdffe_wide -assert-count 0 {t:$sdffe}
+
+
+# different reset signals must use differnt clock gate (2 pos_small)
+select -module sdffe_separate_reset -assert-count 2 t:pos_small
+select -module sdffe_separate_reset -assert-count 0 t:neg_small
+select -module sdffe_separate_reset -assert-count 2 {t:$sdff}
+select -module sdffe_separate_reset -assert-count 0 {t:$sdffe}
+select -clear

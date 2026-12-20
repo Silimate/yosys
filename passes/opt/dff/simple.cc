@@ -33,27 +33,47 @@ struct SimpleContext
 	// Cell to port bit index
 	typedef std::pair<RTLIL::Cell*, int> cell_int_t;
 
-	dict<SigBit, int> bitusers;       // Signal sink count
-	dict<SigBit, cell_int_t> bit2mux; // Signal bit to driving MUX
+	dict<SigBit, int> bitusers;        // Signal sink count
+	dict<SigBit, cell_int_t> bit2mux;  // Signal bit to driving MUX
+	dict<SigBit, cell_int_t> bit2gate; // Signal bit to driving AND/OR
+	pool<SigBit> kept_bits;
 
 	std::vector<Cell *> dff_cells;
 
 	SimpleContext(OptDffWorker &worker) : worker(worker)
 	{
-		// Gathering two kinds of information here for every sigmapped SigBit:
+		// Gathering three kinds of information here for every sigmapped SigBit:
 		// - bitusers: how many users it has (muxes will only be merged into FFs if the FF is the only user)
 		// - bit2mux: the mux cell and bit index that drives it, if any
+		// - bit2gate: the AND/OR cell and bit index that drives it, if any
 
-		for (auto wire : worker.module->wires())
+		for (auto wire : worker.module->wires()) {
+			if (wire->get_bool_attribute(ID::keep))
+				for (auto bit : worker.sigmap(wire))
+					kept_bits.insert(bit);
+
 			if (wire->port_output)
 				for (auto bit : worker.sigmap(wire))
 					bitusers[bit]++;
+		}
 
 		for (auto cell : worker.module->cells()) {
 			if (cell->type.in(ID($mux), ID($pmux), ID($_MUX_))) {
 				RTLIL::SigSpec sig_y = worker.sigmap(cell->getPort(ID::Y));
-				for (int i = 0; i < GetSize(sig_y); i++)
-					bit2mux[sig_y[i]] = cell_int_t(cell, i);
+				for (int i = 0; i < GetSize(sig_y); i++) {
+					SigBit bit = sig_y[i];
+					if (kept_bits.count(bit))
+						continue;
+					bit2mux[bit] = cell_int_t(cell, i);
+				}
+			} else if (cell->type.in(ID($and), ID($or), ID($_AND_), ID($_OR_))) {
+				const RTLIL::SigSpec &sig_y = cell->getPort(ID::Y);
+				for (int i = 0; i < GetSize(sig_y); i++) {
+					SigBit bit = worker.sigmap(sig_y[i]);
+					if (kept_bits.count(bit))
+						continue;
+					bit2gate[bit] = cell_int_t(cell, i);
+				}
 			}
 
 			for (auto conn : cell->connections()) {
@@ -256,13 +276,13 @@ struct SimpleContext
 
 		// Check for constant Set/Clear inputs
 		for (int i = 0; i < ff.width; i++) {
-			if (worker.is_always_active(ff.sig_clr[i], ff.pol_clr)) {
+			if (worker.is_always_active(ff.sig_clr[i], ff.pol_clr) && !cell->has_keep_attr()) {
 				worker.initvals.remove_init(ff.sig_q[i]);
 				worker.module->connect(ff.sig_q[i], State::S0);
 				log("Handling always-active CLR at position %d on %s (%s) from module %s (changing to const driver).\n",
 						i, cell, cell->type.unescape(), worker.module);
 				sr_removed = true;
-			} else if (worker.is_always_active(ff.sig_set[i], ff.pol_set)) {
+			} else if (worker.is_always_active(ff.sig_set[i], ff.pol_set) && !cell->has_keep_attr()) {
 				worker.initvals.remove_init(ff.sig_q[i]);
 				if (!ff.pol_clr)
 					worker.module->connect(ff.sig_q[i], ff.sig_clr[i]);
@@ -354,7 +374,7 @@ struct SimpleContext
 			return false;
 		}
 
-		if (worker.is_active(ff.sig_aload, ff.pol_aload)) {
+		if (worker.is_active(ff.sig_aload, ff.pol_aload) && !cell->has_keep_attr()) {
 			// ALOAD always active
 			log("Handling always-active async load on %s (%s) from module %s (changing to combinatorial circuit).\n",
 					cell, cell->type.unescape(), worker.module);
@@ -412,7 +432,7 @@ struct SimpleContext
 					cell, cell->type.unescape(), worker.module);
 			ff.has_arst = false;
 			changed = true;
-		} else if (worker.is_always_active(ff.sig_arst, ff.pol_arst)) {
+		} else if (worker.is_always_active(ff.sig_arst, ff.pol_arst) && !cell->has_keep_attr()) {
 			log("Handling always-active ARST on %s (%s) from module %s (changing to const driver).\n",
 					cell, cell->type.unescape(), worker.module);
 			ff.remove();
@@ -514,6 +534,26 @@ struct SimpleContext
 		}
 	}
 
+	bool finish_split(FfData &ff, Cell *cell, Cell *new_cell, const std::vector<int> &remaining_indices, bool &changed)
+	{
+		if (remaining_indices.empty()) {
+			if (new_cell && cell->has_keep_attr())
+				worker.module->swap_names(cell, new_cell);
+			worker.module->remove(cell);
+			return true;
+		}
+
+		if (GetSize(remaining_indices) != ff.width) {
+			ff = ff.slice(remaining_indices);
+			ff.cell = cell;
+			if (cell->has_keep_attr())
+				ff.name = cell->name;
+			changed = true;
+		}
+
+		return false;
+	}
+
 	bool try_merge_srst(FfData &ff, Cell *cell, bool &changed)
 	{
 		std::map<ctrls_t, std::vector<int>> groups;
@@ -566,6 +606,7 @@ struct SimpleContext
 
 		Const val_srst = val_srst_builder.build();
 
+		Cell *new_cell = nullptr;
 		for (auto &it : groups) {
 			FfData new_ff = ff.slice(it.second);
 			Const::Builder new_val_srst_builder(new_ff.width);
@@ -581,8 +622,9 @@ struct SimpleContext
 			if (new_ff.has_ce)
 				new_ff.ce_over_srst = true;
 
-			Cell *new_cell = new_ff.emit();
-			worker.module->swap_names(cell, new_cell);
+			new_cell = new_ff.emit();
+			if (!cell->has_keep_attr()) // SILIMATE: finish_split names a kept cell's parts
+				worker.module->swap_names(cell, new_cell);
 			if (new_cell)
 				dff_cells.push_back(new_cell);
 
@@ -591,18 +633,7 @@ struct SimpleContext
 					log_signal(new_ff.sig_d), log_signal(new_ff.sig_q), log_signal(new_ff.val_srst));
 		}
 
-		if (remaining_indices.empty()) {
-			worker.module->remove(cell);
-			return true;
-		}
-
-		if (GetSize(remaining_indices) != ff.width) {
-			ff = ff.slice(remaining_indices);
-			ff.cell = cell;
-			changed = true;
-		}
-
-		return false;
+		return finish_split(ff, cell, new_cell, remaining_indices, changed);
 	}
 
 	bool try_merge_ce(FfData &ff, Cell *cell, bool &changed)
@@ -611,6 +642,11 @@ struct SimpleContext
 		std::vector<int> remaining_indices;
 
 		for (int i = 0; i < ff.width; i++) {
+			if (kept_bits.count(worker.sigmap(ff.sig_d[i]))) {
+				remaining_indices.push_back(i);
+				continue;
+			}
+
 			ctrls_t enables;
 
 			while (bit2mux.count(ff.sig_d[i]) && bitusers[ff.sig_d[i]] == 1) {
@@ -633,6 +669,24 @@ struct SimpleContext
 				}
 			}
 
+			// Q & x = x ? Q : 0
+			// Q | x = x ? 1 : Q
+			SigBit d = worker.sigmap(ff.sig_d[i]);
+			if (bit2gate.count(d) && bitusers[d] == 1) {
+				auto [gate, index] = bit2gate.at(d);
+				SigBit q = worker.sigmap(ff.sig_q[i]);
+				bool is_and = gate->type.in(ID($and), ID($_AND_));
+				// Y bits past the A or B width come from extension, not from the inputs
+				if (index < GetSize(gate->getPort(ID::A)) && index < GetSize(gate->getPort(ID::B))) {
+					SigBit a = port_bit(gate, ID::A, index);
+					SigBit b = port_bit(gate, ID::B, index);
+					if (a == q || b == q) {
+						enables.insert(ctrl_t(a == q ? b : a, !is_and));
+						ff.sig_d[i] = is_and ? State::S0 : State::S1;
+					}
+				}
+			}
+
 			patterns_t patterns;
 			if (!worker.opt.simple_dffe)
 				patterns = find_muxtree_feedback_patterns(ff.sig_d[i], ff.sig_q[i], pattern_t());
@@ -647,6 +701,7 @@ struct SimpleContext
 			}
 		}
 
+		Cell *new_cell = nullptr;
 		for (auto &it : groups) {
 			FfData new_ff = ff.slice(it.second);
 			ctrl_t en = make_patterns_logic(it.first.first, it.first.second, ff.is_fine, cell);
@@ -656,8 +711,9 @@ struct SimpleContext
 			new_ff.pol_ce = en.second;
 			new_ff.ce_over_srst = false;
 
-			Cell *new_cell = new_ff.emit();
-			worker.module->swap_names(cell, new_cell);
+			new_cell = new_ff.emit();
+			if (!cell->has_keep_attr()) // SILIMATE: finish_split names a kept cell's parts
+				worker.module->swap_names(cell, new_cell);
 			if (new_cell)
 				dff_cells.push_back(new_cell);
 
@@ -666,18 +722,7 @@ struct SimpleContext
 					log_signal(new_ff.sig_d), log_signal(new_ff.sig_q));
 		}
 
-		if (remaining_indices.empty()) {
-			worker.module->remove(cell);
-			return true;
-		}
-
-		if (GetSize(remaining_indices) != ff.width) {
-			ff = ff.slice(remaining_indices);
-			ff.cell = cell;
-			changed = true;
-		}
-
-		return false;
+		return finish_split(ff, cell, new_cell, remaining_indices, changed);
 	}
 
 	bool run()
@@ -724,8 +769,13 @@ struct SimpleContext
 				optimize_const_clk(ff, cell, changed);
 
 			// Feedback (D=Q) opt
-			if ((ff.has_clk || ff.has_gclk) && ff.sig_d == ff.sig_q)
-				optimize_d_equals_q(ff, cell, changed);
+			if ((ff.has_clk || ff.has_gclk) && ff.sig_d == ff.sig_q) {
+				bool d_has_kept_bit = false;
+				for (int i = 0; i < ff.width; i++)
+					if (kept_bits.count(worker.sigmap(ff.sig_d[i]))) { d_has_kept_bit = true; break; }
+				if (!d_has_kept_bit)
+					optimize_d_equals_q(ff, cell, changed);
+			}
 
 			if (ff.has_aload && !ff.has_clk && ff.sig_ad == ff.sig_q) {
 				log_debug("Handling AD = Q on %s (%s) from module %s (removing async load path).\n",
@@ -750,6 +800,11 @@ struct SimpleContext
 					did_something = true;
 					continue;
 				}
+			}
+
+			if (changed && cell->has_keep_attr() && ff.emits_const_driver()) {
+				log("Not removing kept %s (%s) from module %s.\n", cell, cell->type.unescape(), worker.module);
+				continue;
 			}
 
 			if (changed) {

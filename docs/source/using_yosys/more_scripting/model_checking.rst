@@ -19,6 +19,35 @@ Other applications include checking if a module conforms to interface standards.
 
 The `sat` command in Yosys can be used to perform Symbolic Model Checking.
 
+General Advice
+~~~~~~~~~~~~~~
+
+When running symbolic model checking from within yosys, there are a few things to keep in mind.
+
+1. Add ``async2sync; chformal -lower`` (or replace ``async2sync`` with ``clk2fflogic``)
+   after running hierarchy. ``async2sync`` does what it's name suggests and synchronizes asynchronous cells.
+   That transformation should be used when the async signals are actually synchronized to a clock.
+   ``clk2fflogic`` should be used if the assertions are on multiple different clocks.
+   ``chformal -lower`` transforms ``$check`` cells into the appropriate ``$assert`` or ``$cover`` cells.
+2. Some frontends such as ``read_slang`` have different semantics regarding how they handle undriven bits.
+   To canonicalize them you may want to run ``setundef -undriven -anyseq``.
+   This replaces all wires that are undriven or explicitly set as X with ``$anyseq`` cells.
+
+These are transformations that SBY and EQY performs for you so are only needed if you are not using them.
+Another solution is to use SBY with the
+`none engine <https://yosyshq.readthedocs.io/projects/sby/en/latest/reference.html#none-engine>`_
+and use the generated model file manually.
+
+prep -formal
+^^^^^^^^^^^^
+
+The ``prep`` command provides an experimental ``-formal`` flag to replace most
+manual preparation scripts of this kind. Use ``prep -formal -top <top>`` which runs
+``async2sync`` by default. Use ``prep -formal multiclock -top <top>`` to run
+``clk2fflogic`` instead when designs use multiple clocks.
+Add ``memmap`` to run ``memory_map -formal``, which
+maps memory to registers and address logic.
+
 Checking techmap
 ~~~~~~~~~~~~~~~~
 

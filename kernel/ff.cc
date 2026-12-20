@@ -43,7 +43,7 @@ void manufacture_info(InputType flop, OutputType& info, FfInitVals *initvals) {
 	}
 
 
-	std::string type_str = type.str();
+	std::string type_str = ID::str(type);
 
 	if (type.in(ID($anyinit), ID($ff), ID($dff), ID($dffe), ID($dffsr), ID($dffsre), ID($adff), ID($adffe), ID($aldff), ID($aldffe), ID($sdff), ID($sdffe), ID($sdffce), ID($dlatch), ID($adlatch), ID($dlatchsr), ID($sr))) {
 		if (type.in(ID($anyinit), ID($ff))) {
@@ -906,19 +906,20 @@ void FfData::unmap_srst() {
 	has_srst = false;
 }
 
+bool FfData::emits_const_driver() const {
+	return !has_aload && !has_clk && !has_gclk && !has_sr && !has_arst;
+}
+
 Cell *FfData::emit() {
 	remove();
 	if (!width)
 		return nullptr;
+	if (emits_const_driver()) {
+		module->connect(sig_q, val_init);
+		return nullptr;
+	}
 	if (!has_aload && !has_clk && !has_gclk && !has_sr) {
-		if (has_arst) {
-			// Convert this case to a D latch.
-			arst_to_aload();
-		} else {
-			// No control inputs left.  Turn into a const driver.
-			module->connect(sig_q, val_init);
-			return nullptr;
-		}
+		arst_to_aload();
 	}
 	if (initvals && !is_anyinit)
 		initvals->set_init(sig_q, val_init);
@@ -1077,7 +1078,7 @@ void FfData::flip_bits(const pool<int> &bits) {
 	Wire *new_q = module->addWire(NEW_ID4_SUFFIX("new_q"), width); // SILIMATE: Improve the naming
 
 	if (has_sr && cell) {
-		log_warning("Flipping D/Q/init and inserting priority fixup to legalize %s.%s [%s].\n", module->name.unescape(), cell->name.unescape(), cell->type.unescape());
+		log_warning("Flipping D/Q/init and inserting priority fixup to legalize %s.%s [%s].\n", module, cell, cell->type.unescape());
 	}
 
 	if (is_fine) {

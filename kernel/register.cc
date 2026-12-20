@@ -41,6 +41,7 @@ Pass *current_pass;
 std::map<std::string, Frontend*> frontend_register;
 std::map<std::string, Pass*> pass_register;
 std::map<std::string, Backend*> backend_register;
+std::map<std::string, Target> target_register;
 
 std::vector<std::string> Frontend::next_args;
 
@@ -58,7 +59,8 @@ void try_collect_garbage()
 	if (!GarbageCollectionGuard::is_enabled() || !garbage_collection_requested)
 		return;
 	garbage_collection_requested = false;
-	RTLIL::OwningIdString::collect_garbage();
+	if (yosys_design)
+		yosys_design->gc_twines();
 }
 
 Pass::Pass(std::string name, std::string short_help, source_location location) :
@@ -125,7 +127,6 @@ Pass::pre_post_exec_state_t Pass::pre_execute()
 
 void Pass::post_execute(Pass::pre_post_exec_state_t state)
 {
-	IdString::checkpoint();
 	log_suppressed();
 
 	int64_t time_ns = PerformanceTimer::query() - state.begin_ns;
@@ -187,7 +188,7 @@ void Pass::cmd_error(const std::vector<std::string> &args, size_t argidx, std::s
 	help();
 
 	log_cmd_error("Command syntax error: %s\n> %s\n> %*s^\n",
-			msg.c_str(), command_text.c_str(), error_pos, "");
+			msg, command_text, error_pos, "");
 }
 
 void Pass::extra_args(std::vector<std::string> args, size_t argidx, RTLIL::Design *design, bool select)
@@ -308,7 +309,7 @@ void Pass::call(RTLIL::Design *design, std::vector<std::string> args)
 
 void Pass::call_on_selection(RTLIL::Design *design, const RTLIL::Selection &selection, std::string command)
 {
-	std::string backup_selected_active_module = design->selected_active_module;
+	IdString backup_selected_active_module = design->selected_active_module;
 	design->selected_active_module.clear();
 	design->push_selection(selection);
 
@@ -320,7 +321,7 @@ void Pass::call_on_selection(RTLIL::Design *design, const RTLIL::Selection &sele
 
 void Pass::call_on_selection(RTLIL::Design *design, const RTLIL::Selection &selection, std::vector<std::string> args)
 {
-	std::string backup_selected_active_module = design->selected_active_module;
+	IdString backup_selected_active_module = design->selected_active_module;
 	design->selected_active_module.clear();
 	design->push_selection(selection);
 
@@ -332,8 +333,8 @@ void Pass::call_on_selection(RTLIL::Design *design, const RTLIL::Selection &sele
 
 void Pass::call_on_module(RTLIL::Design *design, RTLIL::Module *module, std::string command)
 {
-	std::string backup_selected_active_module = design->selected_active_module;
-	design->selected_active_module = module->name.str();
+	IdString backup_selected_active_module = design->selected_active_module;
+	design->selected_active_module = module->name;
 	design->push_empty_selection();
 	design->select(module);
 
@@ -345,8 +346,8 @@ void Pass::call_on_module(RTLIL::Design *design, RTLIL::Module *module, std::str
 
 void Pass::call_on_module(RTLIL::Design *design, RTLIL::Module *module, std::vector<std::string> args)
 {
-	std::string backup_selected_active_module = design->selected_active_module;
-	design->selected_active_module = module->name.str();
+	IdString backup_selected_active_module = design->selected_active_module;
+	design->selected_active_module = module->name;
 	design->push_empty_selection();
 	design->select(module);
 
@@ -432,9 +433,7 @@ Frontend::Frontend(std::string name, std::string short_help, source_location loc
 
 void Frontend::run_register()
 {
-	if (pass_register.count(pass_name) && !replace_existing_pass())
-		log_error("Unable to register pass '%s', pass already exists!\n", pass_name);
-	pass_register[pass_name] = this;
+	Pass::run_register();
 
 	if (frontend_register.count(frontend_name) && !replace_existing_pass())
 		log_error("Unable to register frontend '%s', frontend already exists!\n", frontend_name);
@@ -447,16 +446,23 @@ Frontend::~Frontend()
 
 void Frontend::execute(std::vector<std::string> args, RTLIL::Design *design)
 {
-	log_assert(next_args.empty());
-	do {
-		std::istream *f = NULL;
-		next_args.clear();
-		auto state = pre_execute();
-		execute(f, std::string(), args, design);
-		post_execute(state);
-		args = next_args;
-		delete f;
-	} while (!args.empty());
+	std::vector<std::string> outer_next_args = std::move(next_args);
+	try {
+		do {
+			std::istream *f = NULL;
+			next_args.clear();
+			auto state = pre_execute();
+			execute(f, std::string(), args, design);
+			post_execute(state);
+			args = std::move(next_args);
+			delete f;
+		} while (!args.empty());
+	}
+	catch (...) {
+		next_args = std::move(outer_next_args);
+		throw;
+	}
+	next_args = std::move(outer_next_args);
 }
 
 FILE *Frontend::current_script_file = NULL;
@@ -580,11 +586,9 @@ Backend::Backend(std::string name, std::string short_help, source_location locat
 
 void Backend::run_register()
 {
-	if (pass_register.count(pass_name))
-		log_error("Unable to register pass '%s', pass already exists!\n", pass_name);
-	pass_register[pass_name] = this;
+	Pass::run_register();
 
-	if (backend_register.count(backend_name))
+	if (backend_register.count(backend_name) && !replace_existing_pass())
 		log_error("Unable to register backend '%s', backend already exists!\n", backend_name);
 	backend_register[backend_name] = this;
 }
@@ -943,8 +947,20 @@ struct HelpPass : public Pass {
 				else if (source_file.find("frontends/") == 0 || (!has_source && name.find("write_") == 0))
 					cmd_help.group = "frontends";
 				else if (has_source) {
-					if (source_path.has_parent_path() && !skip_source_group)
-						cmd_help.group = source_path.parent_path().string();
+					if (source_path.has_parent_path() && !skip_source_group) {
+						// limited to two levels of auto path grouping
+						// e.g. passes/opt/dff/opt_dff.cc -> passes/opt
+						std::filesystem::path parent_path;
+						for (auto path : source_path.parent_path()) {
+							if (parent_path.empty()) {
+								parent_path = path;
+							} else {
+								parent_path /= path;
+								break;
+							}
+						}
+						cmd_help.group = parent_path.string();
+					}
 				}
 				// implicit !has_source
 				else if (name.find("equiv") == 0)
@@ -1000,7 +1016,7 @@ struct HelpPass : public Pass {
 		for (auto it : StaticCellTypes::builder.cells) {
 			if (!StaticCellTypes::categories.is_known(it.type))
 				continue;
-			auto name = it.type.str();
+			auto name = ID::str(it.type);
 			if (cell_help_messages.contains(name)) {
 				auto cell_help = cell_help_messages.get(name);
 				groups[cell_help.group].emplace_back(name);
@@ -1038,10 +1054,10 @@ struct HelpPass : public Pass {
 			json.name("code"); json.value(ch.code);
 			vector<string> inputs, outputs;
 			for (auto &input : ct.inputs)
-				inputs.push_back(input.str());
+				inputs.push_back(ID::str(input));
 			json.name("inputs"); json.value(inputs);
 			for (auto &output : ct.outputs)
-				outputs.push_back(output.str());
+				outputs.push_back(ID::str(output));
 			json.name("outputs"); json.value(outputs);
 			vector<string> properties;
 			// CellType properties
@@ -1110,7 +1126,7 @@ struct HelpPass : public Pass {
 				auto help_cell = cell_help_messages.get(args[1]);
 				if (is_code_getter(args[1])) {
 						log("\n");
-						log("%s\n", help_cell.code);
+						log_lines(help_cell.code);
 				} else {
 					log("\n");
 					log("    %s %s\n", help_cell.name, help_cell.ports);
@@ -1123,7 +1139,7 @@ struct HelpPass : public Pass {
 							if (line != "::") log("%s\n", line);
 						}
 					} else if (help_cell.desc.length()) {
-						log("%s\n", help_cell.desc);
+						log_lines(help_cell.desc);
 					} else {
 						log("No help message for this cell type found.\n");
 					}

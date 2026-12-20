@@ -9,11 +9,11 @@ USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
 
 struct ClockGateCell {
-	IdString name;
-	IdString ce_pin;
-	IdString clk_in_pin;
-	IdString clk_out_pin;
-	std::vector<IdString> tie_lo_pins;
+	std::string name;
+	std::string ce_pin;
+	std::string clk_in_pin;
+	std::string clk_out_pin;
+	std::vector<std::string> tie_lo_pins;
 };
 
 ClockGateCell icg_from_arg(std::string& name, std::string& str) {
@@ -97,21 +97,21 @@ static std::pair<std::optional<ClockGateCell>, std::optional<ClockGateCell>>
 			if (pin->find("clock_gate_clock_pin")) {
 				if (!icg_interface.clk_in_pin.empty()) {
 					log_warning("Malformed liberty file - multiple clock_gate_clock_pin in cell %s\n",
-						cell_name.c_str());
+						cell_name);
 					continue;
 				} else
 					icg_interface.clk_in_pin = RTLIL::escape_id(pin->args[0]);
 			} else if (pin->find("clock_gate_out_pin")) {
 				if (!icg_interface.clk_out_pin.empty()) {
 					log_warning("Malformed liberty file - multiple clock_gate_out_pin in cell %s\n",
-						cell_name.c_str());
+						cell_name);
 					continue;
 				} else
 					icg_interface.clk_out_pin = RTLIL::escape_id(pin->args[0]);
 			} else if (pin->find("clock_gate_enable_pin")) {
 				if (!icg_interface.ce_pin.empty()) {
 					log_warning("Malformed liberty file - multiple clock_gate_enable_pin in cell %s\n",
-						cell_name.c_str());
+						cell_name);
 					continue;
 				} else
 					icg_interface.ce_pin = RTLIL::escape_id(pin->args[0]);
@@ -123,24 +123,24 @@ static std::pair<std::optional<ClockGateCell>, std::optional<ClockGateCell>>
 					continue;
 
 				log_warning("Malformed liberty file - extra pin %s in cell %s\n",
-					pin->args[0].c_str(), cell_name.c_str());
+					pin->args[0], cell_name);
 				continue;
 			}
 		}
 
 		if (icg_interface.clk_in_pin.empty()) {
 			log_warning("Malformed liberty file - missing clock_gate_clock_pin in cell %s\n",
-				cell_name.c_str());
+				cell_name);
 			continue;
 		}
 		if (icg_interface.clk_out_pin.empty()) {
 			log_warning("Malformed liberty file - missing clock_gate_out_pin in cell %s\n",
-				cell_name.c_str());
+				cell_name);
 			continue;
 		}
 		if (icg_interface.ce_pin.empty()) {
 			log_warning("Malformed liberty file - missing clock_gate_enable_pin in cell %s\n",
-				cell_name.c_str());
+				cell_name);
 			continue;
 		}
 
@@ -187,10 +187,8 @@ static std::pair<std::optional<ClockGateCell>, std::optional<ClockGateCell>>
 	return std::make_pair(pos, neg);
 }
 
-static double get_cell_activity(Cell *cell, IdString pin, IdString attr) {
-	const char *name = pin.c_str();
-	if (name[0] == '\\') name++; // remove any backslash prefix
-	std::string prefix = std::string(name) + "="; // prefix for pin (A=0.5)
+static double get_cell_activity(Cell *cell, const std::string &pin, IdString attr) {
+	std::string prefix = pin + "="; // prefix for pin (A=0.5)
 
 	// Full string attribute value from the cell.
 	std::string attribute = cell->get_string_attribute(attr);
@@ -201,7 +199,7 @@ static double get_cell_activity(Cell *cell, IdString pin, IdString attr) {
 
 	// Unable to find any corresponding value, return default
 	log_warning("Unable to find attribute %s on pin %s on cell %s",
-		attr.c_str(), pin.c_str(), cell->name.c_str());
+		PooledName(cell->module->design, attr), pin, cell->name);
 	return (attr == ID($DUTY)) ? 1.0 : 0.0;
 }
 
@@ -456,7 +454,7 @@ struct ClockgatePass : public Pass {
 					if (use_disabled_threshold) {
 
 						// Calculate the duty cycle of the enable signal.
-						double ce_duty = get_cell_activity(cell, ID(EN), ID($DUTY));
+						double ce_duty = get_cell_activity(cell, "EN", ID($DUTY));
 						double ce_active_frac = info.pol_ce ? ce_duty : (1.0 - ce_duty);
 
 						// Fraction of time this FF is disabled (CE not asserted).
@@ -464,7 +462,7 @@ struct ClockgatePass : public Pass {
 
 						// A sync reset over the enable also opens the gate.
 						if (info.srst_bit.is_wire()) {
-							double srst_duty = get_cell_activity(cell, ID(SRST), ID($DUTY));
+							double srst_duty = get_cell_activity(cell, "SRST", ID($DUTY));
 							double srst_active_frac = info.pol_srst ? srst_duty : (1.0 - srst_duty);
 							disabled_frac *= 1.0 - srst_active_frac;
 						}
@@ -507,16 +505,16 @@ struct ClockgatePass : public Pass {
 				// If disabled threshold is used, calculate the activity/duty of the gated clock.
 				if (use_disabled_threshold) {
 					Cell* rep = gclk.representative_ff;
-					double clk_duty = get_cell_activity(rep, ID(CLK), ID($DUTY));
-					double ce_duty = get_cell_activity(rep, ID(EN), ID($DUTY));
-					double clk_activity = get_cell_activity(rep, ID(CLK), ID($ACKT));
-					double ce_activity = get_cell_activity(rep, ID(EN), ID($ACKT));
+					double clk_duty = get_cell_activity(rep, "CLK", ID($DUTY));
+					double ce_duty = get_cell_activity(rep, "EN", ID($DUTY));
+					double clk_activity = get_cell_activity(rep, "CLK", ID($ACKT));
+					double ce_activity = get_cell_activity(rep, "EN", ID($ACKT));
 					double ce_active_frac = clk.pol_ce ? ce_duty : (1.0 - ce_duty);
 
 					// The ICG enable is CE | SRST, whose toggles each pass while the other is inactive.
 					if (clk.srst_bit.is_wire()) {
-						double srst_duty = get_cell_activity(rep, ID(SRST), ID($DUTY));
-						double srst_activity = get_cell_activity(rep, ID(SRST), ID($ACKT));
+						double srst_duty = get_cell_activity(rep, "SRST", ID($DUTY));
+						double srst_activity = get_cell_activity(rep, "SRST", ID($ACKT));
 						double srst_active_frac = clk.pol_srst ? srst_duty : (1.0 - srst_duty);
 						ce_activity = ce_activity * (1.0 - srst_active_frac) + srst_activity * (1.0 - ce_active_frac);
 						ce_active_frac = 1.0 - (1.0 - ce_active_frac) * (1.0 - srst_active_frac);
@@ -577,7 +575,7 @@ struct ClockgatePass : public Pass {
 						gclk.en_cells.push_back(srst_not);
 						srst = srst_not_wire;
 					}
-					SigBit ce = icg->getPort(matching_icg_desc->ce_pin);
+					SigBit ce = icg->getPort(module->twines().add(matching_icg_desc->ce_pin));
 					Wire *en_wire = module->addWire(NEW_ID2_SUFFIX("en_w"));
 					Cell *en_or = word_level
 						? module->addOr(NEW_ID2_SUFFIX("en_or"), ce, srst, en_wire)
@@ -618,7 +616,7 @@ struct ClockgatePass : public Pass {
 				// Rebuild the flop
 				Cell *new_ff = ff.emit();
 				new_ff->set_bool_attribute(ID::is_clock_gated);
-				new_ff->set_string_attribute(ID(preqorsor_icg), it->second.icg_cell->name.str());
+				new_ff->set_string_attribute(new_ff->twines().add("\\preqorsor_icg"), it->second.icg_cell->name.str());
 
 				// Update the flop with new activity/duty attributes
 				if (it->second.activity_set) {

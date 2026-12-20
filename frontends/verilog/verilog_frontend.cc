@@ -216,6 +216,9 @@ struct VerilogFrontend : public Frontend {
 		log("    -noautowire\n");
 		log("        make the default of `default_nettype be \"none\" instead of \"wire\".\n");
 		log("\n");
+		log("    -unroll-limit <limit (default=1000000)>\n");
+		log("        set the limit for how many loop unrolls occur by default\n");
+		log("\n");
 		log("    -setattr <attribute_name>\n");
 		log("        set the specified attribute (to the value 1) on all loaded modules\n");
 		log("\n");
@@ -276,6 +279,7 @@ struct VerilogFrontend : public Frontend {
 		bool flag_nosynthesis = false;
 		bool flag_yydebug = false;
 		bool flag_relative_share = false;
+		int  flag_unroll_limit = 1000000; // SILIMATE: 4000 upstream, which rejects large arrays
 		define_map_t defines_map;
 
 		std::list<std::string> include_dirs;
@@ -449,6 +453,11 @@ struct VerilogFrontend : public Frontend {
 				parse_state.default_nettype_wire = false;
 				continue;
 			}
+			if (arg == "-unroll-limit" && argidx+1 < args.size()) {
+				flag_unroll_limit = stoi(args[++argidx]);
+				if (flag_unroll_limit < 0) log_error("Cannot choose negative value for -unroll-limit");
+				continue;
+			}
 			if (arg == "-setattr" && argidx+1 < args.size()) {
 				attributes.push_back(RTLIL::escape_id(args[++argidx]));
 				continue;
@@ -495,23 +504,27 @@ struct VerilogFrontend : public Frontend {
 
 		log_header(design, "Executing Verilog-2005 frontend: %s\n", filename);
 
+		AST::DesignScope design_scope(design);
+
 		log("Parsing %s%s input from `%s' to AST representation.\n",
-				parse_mode.formal ? "formal " : "", parse_mode.sv ? "SystemVerilog" : "Verilog", filename.c_str());
+				parse_mode.formal ? "formal " : "", parse_mode.sv ? "SystemVerilog" : "Verilog", filename);
 
 		if (flag_relative_share) {
 			auto share_path = proc_share_dirname();
 			if (filename.substr(0, share_path.length()) == share_path)
 				filename = std::string("+/") + filename.substr(share_path.length());
-			log("new filename %s\n", filename.c_str());
+			log("new filename %s\n", filename);
 		}
-		AST::sv_mode_but_global_and_used_for_literally_one_condition = parse_mode.sv;
 		std::string code_after_preproc;
 
 		parse_state.lexin = f;
 		if (!flag_nopp) {
 			code_after_preproc = frontend_verilog_preproc(*f, filename, defines_map, *design->verilog_defines, include_dirs, parse_mode);
-			if (flag_ppdump)
-				log("-- Verilog code after preprocessor --\n%s-- END OF DUMP --\n", code_after_preproc);
+			if (flag_ppdump) {
+				log("-- Verilog code after preprocessor --\n");
+				log_lines(code_after_preproc);
+				log("-- END OF DUMP --\n");
+			}
 			parse_state.lexin = new std::istringstream(code_after_preproc);
 		}
 
@@ -549,16 +562,18 @@ struct VerilogFrontend : public Frontend {
 
 		for (auto &child : parse_state.current_ast->children) {
 			if (child->type == AST::AST_MODULE)
-				for (auto &attr : attributes)
-					if (child->attributes.count(attr) == 0)
-						child->attributes[attr] = AST::AstNode::mkconst_int(top_loc, 1, false);
+				for (auto &attr : attributes) {
+					IdString attr_id = AST::intern_attr_name(attr);
+					if (child->attributes.count(attr_id) == 0)
+						child->attributes[attr_id] = AST::AstNode::mkconst_int(top_loc, 1, false);
+				}
 		}
 
 		if (flag_nodpi)
 			error_on_dpi_function(parse_state.current_ast);
 
 		AST::process(design, parse_state.current_ast, flag_nodisplay, flag_dump_ast1, flag_dump_ast2, flag_no_dump_ptr, flag_dump_vlog1, flag_dump_vlog2, flag_dump_rtlil, flag_nolatches,
-				flag_nomeminit, flag_nomem2reg, flag_mem2reg, flag_noblackbox, parse_mode.lib, flag_nowb, flag_noopt, flag_icells, flag_pwires, flag_nooverwrite, flag_overwrite, flag_defer, parse_state.default_nettype_wire);
+				flag_nomeminit, flag_nomem2reg, flag_mem2reg, flag_noblackbox, parse_mode.lib, flag_nowb, flag_noopt, flag_icells, flag_pwires, flag_nooverwrite, flag_overwrite, flag_defer, parse_state.default_nettype_wire, parse_mode.sv, flag_unroll_limit);
 
 
 		if (!flag_nopp)

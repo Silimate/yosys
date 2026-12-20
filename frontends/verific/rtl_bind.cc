@@ -436,7 +436,7 @@ void RtlBinder::stamp(Instance *inst, const RTLIL::SigSpec &sig_q, const std::ve
 		reg->var_bit(b, reg_bit);
 		if (!net->var_bit(sig_q[b].offset, net_bit) || net_bit != reg_bit) {
 			log_warning("RTL bind of register %s rejected: Q bit %d decodes to %s bit %lld but drives %s[%d] (bit %lld)\n",
-					inst->Name(), b, reg->var.c_str(), reg_bit, log_id(sig_q[b].wire), sig_q[b].offset, net_bit);
+					inst->Name(), b, reg->var.c_str(), reg_bit, sig_q[b].wire, sig_q[b].offset, net_bit);
 			reg.reset();
 		}
 	}
@@ -473,14 +473,14 @@ void RtlBinder::finish(RTLIL::Module *module)
 {
 	if (decoded_bits || fallback_bits || missing_bits)
 		log("  RTL bind of module %s: %d register bit(s) placed from their register name, %d from their net, %d unbound.\n",
-				log_id(module->name), decoded_bits, fallback_bits, missing_bits);
+				module, decoded_bits, fallback_bits, missing_bits);
 	for (auto wire : module->wires())
 		list_variable(place_net(wire));
 	// A memory (an array Verific extracts as a RAM, e.g. `force_ram`) is one flat `$mem`, so this
 	// is where a reader finds its declared shape
 	for (auto &it : module->memories)
 		if (it.first.isPublic())
-			if (std::optional<Location> loc = place(it.first.unescape()))
+			if (std::optional<Location> loc = place(module->twines().unescaped_str(it.first)))
 				list_variable(&*loc);
 	std::string dims;
 	for (auto &it : obj_dims)

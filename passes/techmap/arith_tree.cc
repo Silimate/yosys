@@ -84,7 +84,7 @@ static void sub_to_neg(Module *module, const pool<IdString> &rewritten)
 		cell->fixup_parameters();
 	}
 	if (chained)
-		log("Chained %d negation(s) into trees in %s.\n", chained, log_id(module));
+		log("Chained %d negation(s) into trees in %s.\n", chained, module);
 }
 
 // Widen each adder back over the low bits opt_expr stripped from it, so the adder feeding it has one reader
@@ -1738,13 +1738,13 @@ struct ArithTreeWorker {
 				if (op.offset != 0)
 					weighted++;
 			if (weighted)
-				log("Reduced %d weighted operand(s) into the tree at %s.\n", weighted, log_id(root));
+				log("Reduced %d weighted operand(s) into the tree at %s.\n", weighted, root);
 			int sext = 0;
 			for (auto c : chain)
 				if (sext_linked.count(c))
 					sext++;
 			if (sext)
-				log("Chained %d sign-extended difference(s) into the tree at %s.\n", sext, log_id(root));
+				log("Chained %d sign-extended difference(s) into the tree at %s.\n", sext, root);
 
 			for (auto c : chain)
 				to_remove.insert(c);
@@ -1939,7 +1939,7 @@ struct ArithTreePass : public Pass {
 				const std::string &v = args[++argidx];
 				if (v == "fa") { opt.strategy = CompressorTree::Strategy::FA_ONLY; }
 				else if (v == "42") { opt.strategy = CompressorTree::Strategy::PREFER_42; }
-				else { log_cmd_error("arith_tree: unknown -strategy '%s'\n", v.c_str()); }
+				else { log_cmd_error("arith_tree: unknown -strategy '%s'\n", v); }
 				continue;
 			}
 			if (arg == "-final" && argidx + 1 < args.size()) {
@@ -1948,7 +1948,7 @@ struct ArithTreePass : public Pass {
 				else if (v == "ripple") { opt.final_mode = CompressorTree::FinalMode::RIPPLE; }
 				else if (v == "prefix") { opt.final_mode = CompressorTree::FinalMode::PREFIX; }
 				else if (v == "prefix-cmos") { opt.final_mode = CompressorTree::FinalMode::PREFIX_CMOS; } // SILIMATE
-				else { log_cmd_error("arith_tree: unknown -final '%s'\n", v.c_str()); }
+				else { log_cmd_error("arith_tree: unknown -final '%s'\n", v); }
 				continue;
 			}
 			if (arg == "-no-fma") {

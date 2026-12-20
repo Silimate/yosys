@@ -95,7 +95,7 @@ code
 	autoremove(addsub2);
 
 	// Log, fixup, accept
-	log("addsub_const pattern in %s: addsub1=%s, addsub2=%s\n", log_id(module), log_id(addsub1), log_id(addsub2));
+	log("addsub_const pattern in %s: addsub1=%s, addsub2=%s\n", module, addsub1, addsub2);
 	cell->fixup_parameters();
 	accept;
 endcode
