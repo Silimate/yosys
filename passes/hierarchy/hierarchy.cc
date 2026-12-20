@@ -1067,15 +1067,14 @@ struct HierarchyPass : public Pass {
 
 		bool verific_mod = false;
 #ifdef YOSYS_ENABLE_VERIFIC
-		if (auto verific_session = VerificSession::deferred_end(design)) {
-			verific_mod = verific_import_pending;
-			if (verific_mod) {
-				if (top_mod == nullptr && !load_top_mod.empty()) {
-					load_top_mod = verific_import(design, parameters, load_top_mod, {.keep_state = true}); // SILIMATE: the session cleans up
-					top_mod = design->module(RTLIL::escape_id(load_top_mod));
-				} else {
-					verific_import(design, parameters, std::string(), {.keep_state = true});
-				}
+		// SILIMATE: with no import pending, Verific's state is left to whoever kept it (keep_state)
+		if (auto verific_session = verific_import_pending ? VerificSession::deferred_end(design) : nullptr) {
+			verific_mod = true;
+			if (top_mod == nullptr && !load_top_mod.empty()) {
+				load_top_mod = verific_import(design, parameters, load_top_mod, {.keep_state = true}); // SILIMATE: the session cleans up
+				top_mod = design->module(RTLIL::escape_id(load_top_mod));
+			} else {
+				verific_import(design, parameters, std::string(), {.keep_state = true});
 			}
 		}
 #endif

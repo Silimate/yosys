@@ -44,6 +44,15 @@ TEST_F(VerificImportTest, KeepStateAllowsAnotherImport)
 	EXPECT_EQ(veri_file::GetModule("top"), nullptr);
 }
 
+TEST_F(VerificImportTest, HierarchyLeavesKeptStateAlone)
+{
+	Design design;
+	analyze(design, "module top(input a, output y); assign y = ~a; endmodule\n");
+	verific_import(&design, {}, "top", {.keep_state = true});
+	Pass::call(&design, "hierarchy -top top");
+	EXPECT_NE(veri_file::GetModule("top"), nullptr);
+}
+
 TEST_F(VerificImportTest, ThrowErrorsRemovesTheInterruptedModule)
 {
 	Design design;
