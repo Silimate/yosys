@@ -160,3 +160,42 @@ user.addCell("\\u_sized", "\\sized").setParam("\\WIDTH", Const(6, 32))
 dst.run_pass("hierarchy -top user")
 sized = dst.module(user.cell("\\u_sized").type)
 assert sized.wire("\\y").width == 6 and sized.wire("\\y").has_attribute("\\note_sized")
+
+# a clone in no design keeps its names whatever happens to the source design
+def saved_clone(forget):
+	scratch = ys.Design()
+	saved = scratch.addModule("\\saved")
+	saved.addWire("\\saved_wire", 2).set_string_attribute("\\saved_note", "x")
+	clone = saved.clone()
+	expected = clone.rtlil_dump()
+	forget(scratch, saved)
+	refill = scratch.addModule("\\refill")
+	for i in range(40):
+		refill.addWire(f"\\refill_{i}")
+	assert clone.wire("\\saved_wire").name == "\\saved_wire" and clone.rtlil_dump() == expected
+	return scratch, clone, expected
+
+def collect(design, module):
+	design.remove(module)
+	assert design.gc_twines() > 0
+
+for forget in (lambda design, module: design.run_pass("design -reset"), collect):
+	scratch, clone, expected = saved_clone(forget)
+	held = clone.wire("\\saved_wire").attributes
+	target = ys.Design()
+	target.add(clone)
+	assert target.module("\\saved").rtlil_dump() == expected
+	held["\\held_note"] = Const(1, 1)
+	assert target.module("\\saved").wire("\\saved_wire").has_attribute("\\held_note")
+	scratch, clone, expected = saved_clone(forget)
+	scratch.add(clone)
+	assert scratch.module("\\saved").rtlil_dump() == expected
+	scratch, clone, expected = saved_clone(forget)
+	clone.design = scratch
+	assert clone.rtlil_dump() == expected
+	scratch.add(clone)
+	assert scratch.module("\\saved").rtlil_dump() == expected
+
+# and so do the objects read from a clone that was not kept
+orphan = src.module("\\copied").clone().wire("\\w_copied")
+assert orphan.name == "\\w_copied" and orphan.has_attribute("\\note_wire")

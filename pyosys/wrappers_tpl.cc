@@ -347,10 +347,21 @@ namespace pyosys {
 		self.selected_members = std::move(fresh);
 	}
 
+	// SILIMATE: a map taken from a clone is still usable once the clone is added, which changes its design
+	struct DesignRef {
+		RTLIL::Module *module;
+		RTLIL::Design *fixed;
+		operator RTLIL::Design *() const { return module ? module->design : fixed; }
+	};
+	static DesignRef design_ref(RTLIL::Design &design) { return {nullptr, &design}; }
+	static DesignRef design_ref(RTLIL::Module &module) { return {&module, nullptr}; }
+	template<typename T>
+	static DesignRef design_ref(T &obj) { return {obj.module, nullptr}; }
+
 	template<typename Value>
 	struct NameMapView {
 		using Map = dict<RTLIL::IdString, Value>;
-		RTLIL::Design *design;
+		DesignRef design;
 		Map *map;
 
 		static constexpr py::return_value_policy policy =
@@ -512,17 +523,21 @@ namespace pyosys {
 			return NameMapCopy<Value>(view);
 	}
 
-	// SILIMATE: a clone in no design still reads its names from the source design, so it keeps that alive
-	static py::object clone_module(RTLIL::Module &self)
+	// SILIMATE: a clone in no design has its names in a private one, kept until the clone is added.
+	// Never destroyed, since the clones aren't either.
+	static auto &clone_designs = *new std::map<RTLIL::Design *, std::shared_ptr<RTLIL::Design>>;
+
+	static RTLIL::Module *clone_module(RTLIL::Module &self)
 	{
-		py::object out = py::cast(self.clone(), py::return_value_policy::reference);
-		if (auto design = self.design->weak_from_this().lock())
-			py::detail::keep_alive_impl(out, py::cast(design));
-		return out;
+		auto design = std::make_shared<RTLIL::Design>();
+		RTLIL::Module *module = self.clone(design.get());
+		design->modules_.erase(module->name);
+		clone_designs[design.get()] = design;
+		return module;
 	}
 
-	// SILIMATE: scripts copy a module with dst.add(module.clone()), and the clone has the source design's ids
-	static void add_module(RTLIL::Design &self, RTLIL::Module *module)
+	// SILIMATE: scripts copy a module with dst.add(module.clone()), so the clone's names move to dst
+	static void set_module_design(RTLIL::Module *module, RTLIL::Design &self)
 	{
 		RTLIL::Design *src = module->design;
 		if (src != &self) {
@@ -588,13 +603,21 @@ namespace pyosys {
 					}
 			}
 		}
+		module->design = &self;
+		if (src != &self)
+			clone_designs.erase(src);
+	}
+
+	static void add_module(RTLIL::Design &self, RTLIL::Module *module)
+	{
+		set_module_design(module, self);
 		self.add(module);
 	}
 
 	template<typename Owner, typename Value>
 	static NameMapView<Value> name_view(Owner &owner, dict<RTLIL::IdString, Value> &map)
 	{
-		return {owning_design(owner), &map};
+		return {design_ref(owner), &map};
 	}
 
 	template<typename Owner, typename PyClass, typename Member>
@@ -869,7 +892,9 @@ namespace pyosys {
 		module_cls.def_property_readonly("ports", &module_ports);
 		// SILIMATE
 		module_cls.def_property("avail_parameters", &avail_parameters_out, &avail_parameters_in);
-		module_cls.def("clone", &clone_module, py::prepend());
+		module_cls.def_property("design", [](RTLIL::Module &self) { return self.design; }, &set_module_design,
+			py::return_value_policy::reference_internal);
+		module_cls.def("clone", &clone_module, py::return_value_policy::reference, py::prepend());
 		py::reinterpret_borrow<py::class_<RTLIL::Selection>>(m.attr("Selection"))
 			.def_property("selected_modules",
 				[](RTLIL::Selection &self) { return py::set(names_out(self, self.selected_modules)); }, &selected_modules_in)
