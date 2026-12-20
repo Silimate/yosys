@@ -71,23 +71,25 @@ struct CellTypes
 		setup_type(ID::lookup(type_str), inputs, outputs, is_evaluable, is_combinatorial, is_synthesizable);
 	}
 
-	void setup_module(RTLIL::Module *module)
+	// SILIMATE: 'user' is the design whose names to register under, if not the module's own
+	void setup_module(RTLIL::Module *module, RTLIL::Design *user = nullptr)
 	{
 		pool<IdString> inputs, outputs;
+		auto name = [&](IdString id) { return user ? user->twines().copy_from(module->twines(), id) : id; };
 		for (auto wire_name : module->ports) {
 			RTLIL::Wire *wire = module->wire(wire_name);
 			if (wire->port_input)
-				inputs.insert(wire->name);
+				inputs.insert(name(wire->name));
 			if (wire->port_output)
-				outputs.insert(wire->name);
+				outputs.insert(name(wire->name));
 		}
-		setup_type(module->name, inputs, outputs);
+		setup_type(name(module->name), inputs, outputs);
 	}
 
-	void setup_design(RTLIL::Design *design)
+	void setup_design(RTLIL::Design *design, RTLIL::Design *user = nullptr)
 	{
 		for (auto module : design->modules())
-			setup_module(module);
+			setup_module(module, user);
 	}
 
 	void setup_internals()

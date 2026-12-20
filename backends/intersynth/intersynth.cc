@@ -119,7 +119,7 @@ struct IntersynthBackend : public Backend {
 		NewCellTypes ct(design);
 
 		for (auto &lib : libs)
-			ct.setup_design(lib.get());
+			ct.setup_design(lib.get(), design);
 
 		for (auto module : design->modules())
 		{

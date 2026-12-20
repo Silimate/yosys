@@ -1,0 +1,20 @@
+# The names from before the mapping are kept in a design of their own.
+read_verilog <<EOT
+module padding; wire q1, q2, q3, q4, q5; endmodule
+module top(input [3:0] i, input clk, output reg o);
+  wire mynet1 = i[0] & i[1] & i[2];
+  wire mynet2 = mynet1 ^ i[3];
+  always @(posedge clk) o <= mynet2 | (i[0] ^ i[2]);
+endmodule
+EOT
+proc
+opt
+techmap
+opt
+select -assert-count 1 top/w:mynet1
+select -assert-count 1 top/w:mynet2
+logger -expect log "Recovered [1-9][0-9]* net name pairs in module `top' out." 1
+recover_names abc
+logger -check-expected
+select -assert-count 1 top/w:mynet2
+check -assert top

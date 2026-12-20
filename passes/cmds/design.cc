@@ -104,7 +104,8 @@ static void import_design(RTLIL::Design *src, RTLIL::Design *dst, std::vector<RT
 			if (fmod == nullptr)
 				continue;
 
-			if (done.count(cell->type) == 0)
+			// SILIMATE: look names up by the source design's ids, as the top above is
+			if (done.count(fmod->name) == 0)
 			{
 				IdString trg_ref = dst->twines().add(
 						TwineSpec::Suffix{as_name_ref, "." + cell->type.unescape()});
@@ -118,10 +119,10 @@ static void import_design(RTLIL::Design *src, RTLIL::Design *dst, std::vector<RT
 				t->attributes.erase(ID::top);
 
 				queue.insert(t);
-				done[cell->type] = trg_ref;
+				done[fmod->name] = trg_ref;
 			}
 
-			cell->type = done.at(cell->type);
+			cell->type = done.at(fmod->name);
 		}
 	}
 }

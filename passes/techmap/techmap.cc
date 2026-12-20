@@ -566,7 +566,7 @@ struct TechmapWorker
 						if (extmapper_module == nullptr)
 						{
 							extmapper_module = extmapper_design->addModule(m_name);
-							RTLIL::Cell *extmapper_cell = extmapper_module->addCell(cell->type, cell);
+							RTLIL::Cell *extmapper_cell = extmapper_module->addCell(extmapper_design->twines().copy_from(design->twines(), cell->type), cell); // SILIMATE: may be the map design
 							extmapper_cell->set_src_attribute(cell->get_src_attribute());
 							int port_counter = 1;
 							for (auto &c : extmapper_cell->connections_) {

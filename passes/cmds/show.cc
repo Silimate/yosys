@@ -649,7 +649,7 @@ struct ShowWorker
 		ct.setup_design(design);
 
 		for (auto &lib : libs)
-			ct.setup_design(lib.get());
+			ct.setup_design(lib.get(), design);
 
 		design->optimize();
 		page_counter = 0;

@@ -103,12 +103,18 @@ public:
 			return true;
 		}
 
+		// SILIMATE: the needle's names are the map design's, so compare them as the haystack's
+		RTLIL::Design *needle_design = needleCell->module->design, *haystack_design = haystackCell->module->design;
+		dict<RTLIL::IdString, RTLIL::Const> needle_dict;
+
 		if (!ignore_parameters) {
 			std::map<RTLIL::IdString, RTLIL::Const> needle_param, haystack_param;
 			std::string needle_type = needleCell->type.str();
 			std::string haystack_type = haystackCell->type.str();
-			for (auto &it : needleCell->parameters)
-				if (!ignored_parameters.count(std::pair<RTLIL::IdString, RTLIL::IdString>(needleCell->type, it.first)))
+			RTLIL::IdString needle_type_id = haystack_design->twines().copy_from(needle_design->twines(), needleCell->type);
+			RTLIL::copy_attr_dict(needle_dict, needleCell->parameters, needle_design, haystack_design);
+			for (auto &it : needle_dict)
+				if (!ignored_parameters.count(std::pair<RTLIL::IdString, RTLIL::IdString>(needle_type_id, it.first)))
 					needle_param[it.first] = unified_param(needle_type, it.first, it.second);
 			for (auto &it : haystackCell->parameters)
 				if (!ignored_parameters.count(std::pair<RTLIL::IdString, RTLIL::IdString>(haystackCell->type, it.first)))
@@ -117,8 +123,11 @@ public:
 				return false;
 		}
 
-		if (cell_attr.size() > 0 && !compareAttributes(cell_attr, needleCell->attributes, haystackCell->attributes))
-			return false;
+		if (cell_attr.size() > 0) {
+			RTLIL::copy_attr_dict(needle_dict, needleCell->attributes, needle_design, haystack_design);
+			if (!compareAttributes(cell_attr, needle_dict, haystackCell->attributes))
+				return false;
+		}
 
 		if (wire_attr.size() > 0)
 		{
@@ -133,9 +142,11 @@ public:
 
 				for (int i = 0; i < min(needleSig.size(), haystackSig.size()); i++) {
 					RTLIL::Wire *needleWire = needleSig[i].wire, *haystackWire = haystackSig[i].wire;
-					if (needleWire != lastNeedleWire || haystackWire != lastHaystackWire)
-						if (!compareAttributes(wire_attr, needleWire ? needleWire->attributes : emptyAttr, haystackWire ? haystackWire->attributes : emptyAttr))
+					if (needleWire != lastNeedleWire || haystackWire != lastHaystackWire) {
+						RTLIL::copy_attr_dict(needle_dict, needleWire ? needleWire->attributes : emptyAttr, needle_design, haystack_design);
+						if (!compareAttributes(wire_attr, needle_dict, haystackWire ? haystackWire->attributes : emptyAttr))
 							return false;
+					}
 					lastNeedleWire = needleWire, lastHaystackWire = haystackWire;
 				}
 			}
