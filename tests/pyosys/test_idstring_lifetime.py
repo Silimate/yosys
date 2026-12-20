@@ -23,18 +23,11 @@ def get_top_module_idstring():
 	# d deallocates
 
 get_top_module_idstring()
-for holder in (external_idstring_holder_0, external_idstring_holder_1):
-	try:
-		str(holder)
-		assert False, "expected RuntimeError"
-	except RuntimeError:
-		pass
+# SILIMATE: the text of a name outlives its design
+assert str(external_idstring_holder_0) == "\\spm"
+assert str(external_idstring_holder_1).startswith(("\\", "$"))
 assert str(d.top_module().name) == "\\spm"
 
 before_reset = d.top_module().name
 ys.run_pass("design -reset", d)
-try:
-	str(before_reset)
-	assert False, "expected RuntimeError"
-except RuntimeError:
-	pass
+assert str(before_reset) == "\\spm" # SILIMATE

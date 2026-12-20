@@ -41,6 +41,8 @@ namespace AST
 	IdString intern_attr_name(std::string_view name);
 	std::string attr_name_str(IdString id);
 	void attr_name_roots(RTLIL::Design *design, const std::function<void(IdString)> &root);
+	struct AstNode;
+	void remap_attr_names(AstNode *node, TwinePool &dst, const TwinePool &src); // SILIMATE
 
 	struct DesignScope {
 		explicit DesignScope(RTLIL::Design *design);

@@ -69,7 +69,7 @@ static void visit_attr_names(const AstNode *node, const std::function<void(IdStr
 		visit_attr_names(child.get(), visit);
 }
 
-static void remap_attr_names(AstNode *node, TwinePool &dst, const TwinePool &src)
+void AST::remap_attr_names(AstNode *node, TwinePool &dst, const TwinePool &src) // SILIMATE: not static, for pyosys
 {
 	std::map<IdString, std::unique_ptr<AstNode>> remapped;
 	for (auto &[key, value] : node->attributes) {

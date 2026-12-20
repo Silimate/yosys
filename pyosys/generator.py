@@ -195,7 +195,7 @@ pyosys_headers = [
 				denylist=frozenset({"bits", "bitvectorize"}),
 			),
 			PyosysClass("AttrObject", denylist=frozenset({"get_blackbox_attribute"})),
-			PyosysClass("Selection"),
+			PyosysClass("Selection", name_pool=True),  # SILIMATE
 			# PyosysClass("Monitor"), # Virtual methods, manually bridged
 			PyosysClass("CaseRule"),
 			PyosysClass("SwitchRule"),
@@ -216,6 +216,7 @@ pyosys_headers = [
 				name_pool=True,
 				string_expr="s.name.str()",
 				hash_expr="s",
+				denylist=frozenset({"connections"}),  # SILIMATE: bound manually to keep names tied to the design
 			),
 			PyosysClass(
 				"Wire",
@@ -250,7 +251,12 @@ pyosys_headers = [
 				shared=True,
 				string_expr="std::to_string((size_t)&s)",  # there is no better identitification string for a Design for good reasons
 				hash_expr="s",
-				denylist=frozenset({"selected_whole_modules"}),  # deprecated
+				denylist=frozenset(
+					{
+						"selected_whole_modules",  # deprecated
+						"add",  # SILIMATE: bound manually to take another design's clone
+					}
+				),
 			),
 		],
 	),
