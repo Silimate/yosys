@@ -69,11 +69,29 @@ setparam -set A_SIGNED 0 -set B_SIGNED 0 top/diff
 arith_tree -fuse-shifted-sums
 select -assert-none t:$fa
 
+# Moving one reader into the child must also block the parent's interior slice.
+design -load original
+connect -port $right A q[8:1]
+submod -name child top/diff top/$left
+arith_tree -fuse-shifted-sums
+select -assert-none t:$fa
+
+# The other operand would keep the full difference live.
+design -load original
+connect -port $left A q[8:1]
+arith_tree -fuse-shifted-sums
+select -assert-none t:$fa
+
 # Expose the operands only with the whole hierarchy available.
 design -load original
 submod -name child top/diff
 design -save nested
 arith_tree -fuse-shifted-sums top
+select -assert-none t:$fa
+# A later hierarchy pass can rederive a parameterized instance without the new ports.
+design -load nested
+setparam -set MODE 1 t:child
+arith_tree -fuse-shifted-sums
 select -assert-none t:$fa
 design -load nested
 flatten

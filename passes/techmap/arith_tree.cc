@@ -1822,8 +1822,7 @@ struct ShiftedSums {
 	struct Match {
 		Cell *consumer;
 		Origin src;
-		SigSpec a, b, other;
-		bool producer_signed;
+		SigSpec other;
 	};
 
 	dict<Module *, int> instances;
@@ -1834,7 +1833,8 @@ struct ShiftedSums {
 	bool keep(const RTLIL::AttrObject *obj) const
 	{
 		return obj->get_bool_attribute(ID::keep) || obj->get_bool_attribute(ID::keep_hierarchy) ||
-		       obj->get_bool_attribute(ID::keep_boundary) || obj->get_bool_attribute(dont_touch) || obj->get_bool_attribute(preserve);
+		       obj->get_bool_attribute(ID::keep_boundary) || obj->get_bool_attribute(dont_touch) ||
+		       obj->get_bool_attribute(preserve);
 	}
 
 	static bool is_signed(Cell *cell)
@@ -1897,6 +1897,13 @@ struct ShiftedSums {
 					if (local.count(src[i]))
 						record(drivers, dst[i], local.at(src[i]));
 			}
+			// A child-local reader would keep the original arithmetic alive.
+			for (auto cell : owner->cells())
+				for (auto &[port, sig] : cell->connections())
+					if (cell->port_dir(port) != RTLIL::PD_OUTPUT)
+						for (auto bit : map(sig))
+							if (local.count(bit))
+								blocked.insert(local.at(bit).producer);
 			for (auto wire : owner->wires())
 				if (keep(wire))
 					for (auto bit : map(wire))
@@ -1906,7 +1913,7 @@ struct ShiftedSums {
 		index(module, nullptr, sigmap);
 		for (auto cell : module->selected_cells()) {
 			auto child = design->module(cell->type);
-			if (!child || child == module || instances.count(child) == 0 || instances.at(child) != 1 ||
+			if (!child || child == module || !cell->parameters.empty() || instances.count(child) == 0 || instances.at(child) != 1 ||
 			    child->get_blackbox_attribute() || child->get_bool_attribute(ID::top) || keep(cell) || keep(child))
 				continue;
 			SigMap map(child);
@@ -1975,7 +1982,12 @@ struct ShiftedSums {
 					continue;
 				auto other = cell->getPort(port == ID::B ? ID::A : ID::B);
 				other.extend_u0(width, is_signed(cell));
-				groups[p].push_back({cell, src, p->getPort(ID::A), p->getPort(ID::B), other, is_signed(p)});
+				auto rhs = sigmap(other);
+				if (std::any_of(rhs.begin(), rhs.end(), [&](SigBit b) {
+					    return drivers.count(b) && drivers.at(b).producer == p;
+				    }))
+					continue;
+				groups[p].push_back({cell, src, other});
 				break;
 			}
 		}
@@ -2003,16 +2015,23 @@ struct ShiftedSums {
 		for (auto module : design->selected_modules())
 			collect(module, min_width);
 
-		// Snapshot both operands before rewriting anything: a reader may itself be a producer.
+		// Do not bypass a reader we are already rewriting as part of an upstream group.
+		pool<Cell *> rewritten;
+		for (auto &match : matches)
+			rewritten.insert(match.consumer);
+		int fused = 0;
 		dict<std::pair<Cell *, IdString>, SigSpec> exports;
 		dict<std::pair<Cell *, int>, SigBit> carries;
 		for (auto &match : matches) {
 			auto [p, instance, offset] = match.src;
+			if (rewritten.count(p))
+				continue;
 			auto cell = match.consumer;
 			auto module = cell->module;
 			SrcScope src_scope(module, {p, cell});
 			int width = GetSize(match.other);
-			auto expose = [&](IdString port, SigSpec sig) {
+			auto expose = [&](IdString port) {
+				auto sig = p->getPort(port);
 				if (!instance)
 					return sig;
 				auto key = std::make_pair(p, port);
@@ -2032,9 +2051,9 @@ struct ShiftedSums {
 				}
 				return exports.at(key);
 			};
-			auto a = expose(ID::A, match.a), b = expose(ID::B, match.b);
-			a.extend_u0(offset + width, match.producer_signed);
-			b.extend_u0(offset + width, match.producer_signed);
+			auto a = expose(ID::A), b = expose(ID::B);
+			a.extend_u0(offset + width, is_signed(p));
+			b.extend_u0(offset + width, is_signed(p));
 			bool sub = p->type == ID($sub);
 			if (sub)
 				b = module->Not(NEW_ID, b);
@@ -2060,8 +2079,9 @@ struct ShiftedSums {
 			cell->setParam(ID::A_SIGNED, 0);
 			cell->setParam(ID::B_SIGNED, 0);
 			cell->fixup_parameters();
+			fused++;
 		}
-		log("Fused %d shifted sum slices using %d low carries.\n", GetSize(matches), GetSize(carries));
+		log("Fused %d shifted sum slices using %d low carries.\n", fused, GetSize(carries));
 	}
 };
 
