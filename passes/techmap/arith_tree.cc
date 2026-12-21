@@ -1813,6 +1813,258 @@ struct ArithTreeWorker {
 	}
 };
 
+// SILIMATE: move a shifted sum into its readers, keeping just the carry across the cut.
+struct ShiftedSums {
+	struct Origin {
+		Cell *producer, *instance;
+		int offset;
+	};
+	struct Match {
+		Cell *consumer;
+		Origin src;
+		SigSpec a, b, other;
+		bool producer_signed;
+	};
+
+	dict<Module *, int> instances;
+	std::vector<Match> matches;
+
+	IdString dont_touch, preserve;
+
+	bool keep(const RTLIL::AttrObject *obj) const
+	{
+		return obj->get_bool_attribute(ID::keep) || obj->get_bool_attribute(ID::keep_hierarchy) ||
+		       obj->get_bool_attribute(ID::keep_boundary) || obj->get_bool_attribute(dont_touch) || obj->get_bool_attribute(preserve);
+	}
+
+	static bool is_signed(Cell *cell)
+	{
+		return cell->getParam(ID::A_SIGNED).as_bool() && cell->getParam(ID::B_SIGNED).as_bool();
+	}
+
+	void collect(Module *module, int min_width)
+	{
+		auto design = module->design;
+		if (keep(module) || module->get_blackbox_attribute())
+			return;
+		std::vector<Cell *> adds;
+		for (auto cell : module->selected_cells()) {
+			if (cell->type != ID($add) || keep(cell))
+				continue;
+			int width = GetSize(cell->getPort(ID::Y));
+			if (width >= std::max(8, min_width) && width <= 64)
+				adds.push_back(cell);
+		}
+		if (adds.empty())
+			return;
+
+		SigMap sigmap(module);
+		dict<SigBit, Origin> drivers;
+		pool<Cell *> blocked;
+		auto index = [&](Module *owner, Cell *instance, SigMap &map) {
+			dict<SigBit, Origin> local;
+			auto record = [&](dict<SigBit, Origin> &table, SigBit bit, Origin src) {
+				if (!bit.wire)
+					return;
+				if (table.count(bit)) {
+					blocked.insert(table.at(bit).producer);
+					blocked.insert(src.producer);
+				}
+				table[bit] = src;
+			};
+			for (auto cell : owner->selected_cells()) {
+				if (!cell->type.in(ID($add), ID($sub)) || keep(cell))
+					continue;
+				const auto &out = cell->getPort(ID::Y);
+				if (GetSize(out) < 10 || GetSize(out) > 80)
+					continue;
+				auto y = map(out);
+				for (int i = 0; i < GetSize(y); i++)
+					record(local, y[i], {cell, instance, i});
+			}
+			if (!instance) {
+				drivers.swap(local);
+				return;
+			}
+			for (auto id : owner->ports) {
+				auto port = owner->wire(id);
+				if (!port->port_output || port->port_input || !instance->hasPort(id))
+					continue;
+				auto src = map(port), dst = sigmap(instance->getPort(id));
+				if (GetSize(src) != GetSize(dst))
+					continue;
+				for (int i = 0; i < GetSize(src); i++)
+					if (local.count(src[i]))
+						record(drivers, dst[i], local.at(src[i]));
+			}
+			for (auto wire : owner->wires())
+				if (keep(wire))
+					for (auto bit : map(wire))
+						if (local.count(bit))
+							blocked.insert(local.at(bit).producer);
+		};
+		index(module, nullptr, sigmap);
+		for (auto cell : module->selected_cells()) {
+			auto child = design->module(cell->type);
+			if (!child || child == module || instances.count(child) == 0 || instances.at(child) != 1 ||
+			    child->get_blackbox_attribute() || child->get_bool_attribute(ID::top) || keep(cell) || keep(child))
+				continue;
+			SigMap map(child);
+			index(child, cell, map);
+		}
+		if (drivers.empty())
+			return;
+
+		// Count distinct readers of just the candidate bits, including unselected cells.
+		dict<Cell *, pool<Cell *>> readers;
+		pool<SigBit> protected_bits;
+		for (auto wire : module->wires()) {
+			bool protect = keep(wire);
+			if (wire->port_output || protect)
+				for (auto bit : sigmap(wire)) {
+					if (protect)
+						protected_bits.insert(bit);
+					if (drivers.count(bit))
+						blocked.insert(drivers.at(bit).producer);
+				}
+		}
+		for (auto cell : module->cells())
+			for (auto &[port, sig] : cell->connections())
+				if (cell->port_dir(port) != RTLIL::PD_OUTPUT)
+					for (auto bit : sigmap(sig))
+						if (drivers.count(bit)) {
+							auto producer = drivers.at(bit).producer;
+							if (blocked.count(producer))
+								continue;
+							auto &uses = readers[producer];
+							uses.insert(cell);
+							if (GetSize(uses) > 4)
+								blocked.insert(producer);
+						}
+
+		dict<Cell *, std::vector<Match>> groups;
+		for (auto cell : adds) {
+			auto y = sigmap(cell->getPort(ID::Y));
+			if (std::any_of(y.begin(), y.end(), [&](SigBit b) { return protected_bits.count(b); }))
+				continue;
+			int width = GetSize(y);
+			for (auto port : {ID::B, ID::A}) {
+				auto input = sigmap(cell->getPort(port));
+				input.extend_u0(width, is_signed(cell));
+				if (!drivers.count(input[0]))
+					continue;
+				auto src = drivers.at(input[0]);
+				auto p = src.producer;
+				int offset = src.offset, pw = GetSize(p->getPort(ID::Y));
+				if (p == cell || blocked.count(p) || offset < 1 || offset > 16 || offset >= width)
+					continue;
+				// Leave single-reader upper slices to ordinary chain formation.
+				if (GetSize(readers.at(p)) == 1 && offset + width >= pw)
+					continue;
+				// Repeated sign bits require enough headroom to rule out signed overflow.
+				if (offset + width > pw && (!is_signed(p) ||
+				    pw <= std::max(GetSize(p->getPort(ID::A)), GetSize(p->getPort(ID::B)))))
+					continue;
+				int i = 0;
+				for (; i < width && drivers.count(input[i]); i++) {
+					auto bit = drivers.at(input[i]);
+					if (bit.producer != p || bit.instance != src.instance || bit.offset != std::min(offset + i, pw - 1))
+						break;
+				}
+				if (i != width)
+					continue;
+				auto other = cell->getPort(port == ID::B ? ID::A : ID::B);
+				other.extend_u0(width, is_signed(cell));
+				groups[p].push_back({cell, src, p->getPort(ID::A), p->getPort(ID::B), other, is_signed(p)});
+				break;
+			}
+		}
+		for (auto &[p, group] : groups) {
+			if (GetSize(readers.at(p)) != GetSize(group))
+				continue;
+			pool<int> offsets;
+			for (auto &match : group)
+				offsets.insert(match.src.offset);
+			if (GetSize(offsets) <= 2)
+				matches.insert(matches.end(), group.begin(), group.end());
+		}
+	}
+
+	void run(Design *design, int min_width)
+	{
+		dont_touch = design->twines().add("\\dont_touch");
+		preserve = design->twines().add("\\preserve");
+		// Only change module interfaces when the entire hierarchy is selected.
+		if (design->full_selection())
+			for (auto module : design->modules())
+				for (auto cell : module->cells())
+					if (auto child = design->module(cell->type))
+						instances[child]++;
+		for (auto module : design->selected_modules())
+			collect(module, min_width);
+
+		// Snapshot both operands before rewriting anything: a reader may itself be a producer.
+		dict<std::pair<Cell *, IdString>, SigSpec> exports;
+		dict<std::pair<Cell *, int>, SigBit> carries;
+		for (auto &match : matches) {
+			auto [p, instance, offset] = match.src;
+			auto cell = match.consumer;
+			auto module = cell->module;
+			SrcScope src_scope(module, {p, cell});
+			int width = GetSize(match.other);
+			auto expose = [&](IdString port, SigSpec sig) {
+				if (!instance)
+					return sig;
+				auto key = std::make_pair(p, port);
+				if (!exports.count(key)) {
+					auto child = p->module;
+					if (GetSize(sig) > GetSize(p->getPort(ID::Y)))
+						sig = sig.extract(0, GetSize(p->getPort(ID::Y)));
+					auto id = child->uniquify(RTLIL::escape_id("shifted_sum_" + std::to_string(GetSize(exports))));
+					auto wire = child->addWire(id, GetSize(sig));
+					wire->port_output = true;
+					wire->port_id = GetSize(child->ports) + 1;
+					child->ports.push_back(id);
+					child->connect(wire, sig);
+					auto net = module->addWire(NEW_ID, GetSize(sig));
+					instance->setPort(id, net);
+					exports[key] = net;
+				}
+				return exports.at(key);
+			};
+			auto a = expose(ID::A, match.a), b = expose(ID::B, match.b);
+			a.extend_u0(offset + width, match.producer_signed);
+			b.extend_u0(offset + width, match.producer_signed);
+			bool sub = p->type == ID($sub);
+			if (sub)
+				b = module->Not(NEW_ID, b);
+			auto key = std::make_pair(p, offset);
+			if (!carries.count(key)) {
+				auto x = a.extract(0, offset), y = b.extract(0, offset);
+				// For subtraction 2*x+1 + 2*~y+1 supplies the two's-complement carry-in.
+				if (sub) {
+					x = SigSpec({x, State::S1});
+					y = SigSpec({y, State::S1});
+				}
+				x.append(State::S0);
+				y.append(State::S0);
+				auto low = module->Add(NEW_ID, x, y);
+				carries[key] = low[GetSize(low) - 1];
+			}
+			auto carry = module->addWire(NEW_ID, width), sum = module->addWire(NEW_ID, width);
+			module->addFa(NEW_ID, match.other, a.extract(offset, width), b.extract(offset, width), carry, sum);
+			SigSpec row(carries.at(key));
+			row.append(SigSpec(carry).extract(0, width - 1));
+			cell->setPort(ID::A, sum);
+			cell->setPort(ID::B, row);
+			cell->setParam(ID::A_SIGNED, 0);
+			cell->setParam(ID::B_SIGNED, 0);
+			cell->fixup_parameters();
+		}
+		log("Fused %d shifted sum slices using %d low carries.\n", GetSize(matches), GetSize(carries));
+	}
+};
+
 struct ArithTreePass : public Pass {
 	ArithTreePass() : Pass("arith_tree", "convert add/sub/macc/alu chains to carry-save adder trees") {}
 
@@ -1909,6 +2161,12 @@ struct ArithTreePass : public Pass {
 		log("        the chain's tree instead of keeping its own multiplier and final\n");
 		log("        adder. Pair it with -sext-const for signed factors.\n");
 		log("\n");
+		log("    -fuse-shifted-sums\n");
+		log("        Fold contiguous shifted slices of an add or subtract into 8-64 bit\n");
+		log("        adders, sharing low carries across up to four readers and two shifts.\n");
+		log("        With full selection, operands can cross a unique child instance.\n");
+		log("        Discarding unused bits can reduce X propagation.\n");
+		log("\n");
 		log("    -cell-fa\n");
 		log("        Schedule the tree at the depths of a cell library's full adder,\n");
 		log("        whose carry is one gate from any input and whose sum is two gates\n");
@@ -1936,6 +2194,7 @@ struct ArithTreePass : public Pass {
 		log_header(design, "Executing ARITH_TREE pass.\n");
 
 		ArithTreeOptions opt;
+		bool fuse_shifted_sums = false;
 
 		size_t argidx;
 		for (argidx = 1; argidx < args.size(); argidx++) {
@@ -1992,6 +2251,10 @@ struct ArithTreePass : public Pass {
 				opt.sext_const = true;
 				continue;
 			}
+			if (arg == "-fuse-shifted-sums") {
+				fuse_shifted_sums = true;
+				continue;
+			}
 			if (arg == "-const-digits") {
 				opt.const_digits = true;
 				continue;
@@ -2003,6 +2266,9 @@ struct ArithTreePass : public Pass {
 			break;
 		}
 		extra_args(args, argidx, design);
+
+		if (fuse_shifted_sums)
+			ShiftedSums().run(design, opt.min_width);
 
 		int prefix_cmos = 0, prefix_kept = 0;
 		for (auto mod : design->selected_modules()) {

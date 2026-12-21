@@ -1,0 +1,91 @@
+# Two readers consume the same sign-extended slice of a full-width difference.
+read_rtlil <<EOT
+module \top
+  wire width 9 input 1 \x
+  wire width 8 input 2 \y
+  wire width 8 input 3 \a
+  wire width 8 input 4 \b
+  wire width 8 output 5 \u
+  wire width 8 output 6 \v
+  wire width 10 \q
+  attribute \src "diff"
+  cell $sub \diff
+    parameter \A_SIGNED 1
+    parameter \B_SIGNED 1
+    parameter \A_WIDTH 9
+    parameter \B_WIDTH 8
+    parameter \Y_WIDTH 10
+    connect \A \x
+    connect \B \y
+    connect \Y \q
+  end
+  attribute \src "left"
+  cell $add $left
+    parameter \A_SIGNED 0
+    parameter \B_SIGNED 0
+    parameter \A_WIDTH 8
+    parameter \B_WIDTH 8
+    parameter \Y_WIDTH 8
+    connect \A \a
+    connect \B { \q [9] \q [9:3] }
+    connect \Y \u
+  end
+  attribute \src "right"
+  cell $add $right
+    parameter \A_SIGNED 0
+    parameter \B_SIGNED 0
+    parameter \A_WIDTH 8
+    parameter \B_WIDTH 8
+    parameter \Y_WIDTH 8
+    connect \A { \q [9] \q [9:3] }
+    connect \B \b
+    connect \Y \v
+  end
+end
+EOT
+hierarchy -top top
+design -save original
+arith_tree
+select -assert-none t:$fa
+
+design -load original
+equiv_opt -assert arith_tree -fuse-shifted-sums
+design -load postopt
+opt_clean
+check -assert
+select -assert-count 2 t:$fa
+select -assert-count 1 t:$add r:Y_WIDTH=5 %i
+select -assert-none t:* a:src %d
+
+# Both readers must qualify. A protected reader leaves the group alone.
+design -load original
+setattr -set keep 1 top/$left
+arith_tree -fuse-shifted-sums
+select -assert-none t:$fa
+
+# An unsigned difference cannot be extended by repeating its high bit.
+design -load original
+setparam -set A_SIGNED 0 -set B_SIGNED 0 top/diff
+arith_tree -fuse-shifted-sums
+select -assert-none t:$fa
+
+# Expose the operands only with the whole hierarchy available.
+design -load original
+submod -name child top/diff
+design -save nested
+arith_tree -fuse-shifted-sums top
+select -assert-none t:$fa
+design -load nested
+flatten
+rename -top gold
+design -stash gold
+design -load nested
+arith_tree -fuse-shifted-sums
+check -assert
+select -assert-count 2 t:$fa
+flatten
+rename -top gate
+design -copy-from gold gold
+miter -equiv -flatten gold gate miter
+hierarchy -top miter
+sat -verify -prove trigger 0
