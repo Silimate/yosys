@@ -1872,7 +1872,7 @@ struct SimWorker : SimShared
 		}
 	}
 
-	void run(Module *topmod, int cycle_width, int numcycles)
+	void run(Module *topmod, uint64_t cycle_width, int numcycles)
 	{
 		log_assert(tops.empty());
 		tops.push_back(new SimInstance(this, scope, topmod));
@@ -1902,7 +1902,7 @@ struct SimWorker : SimShared
 		{
 			if (debug) {
 				log("\n");
-				log("===== %d =====\n", int(cycle_width*cycle + cycle_width/2));
+				log("===== %llu =====\n", (unsigned long long)(cycle_width*cycle + cycle_width/2));
 			}
 			else if (verbose)
 				log("Simulating cycle %d.\n", (cycle*2)+1);
@@ -1917,7 +1917,7 @@ struct SimWorker : SimShared
 
 			if (debug) {
 				log("\n");
-				log("===== %d =====\n", int(cycle_width*cycle + cycle_width));
+				log("===== %llu =====\n", (unsigned long long)(cycle_width*cycle + cycle_width));
 			}
 			else if (verbose)
 				log("Simulating cycle %d.\n", (cycle*2)+2);
@@ -2257,7 +2257,7 @@ struct SimWorker : SimShared
 	{
 		log_assert(tops.empty());
 		fst = new FstData(sim_filename);
-		timescale = fst->getTimescaleString();
+		timescale = std::string("1") + fst->getTimescaleString();
 
 		std::vector<fstHandle> fst_clock;
 
@@ -2479,7 +2479,7 @@ struct SimWorker : SimShared
 		return atoi(name.substr(pos+1).c_str());
 	}
 
-	void run_cosim_aiger_witness(Module *topmod, int cycle_width)
+	void run_cosim_aiger_witness(Module *topmod, uint64_t cycle_width)
 	{
 		log_assert(tops.empty());
 		if (!multiclock && (clock.size()+clockn.size())==0)
@@ -2628,7 +2628,7 @@ struct SimWorker : SimShared
 		return name.substr(0, pos);
 	}
 
-	void run_cosim_btor2_witness(Module *topmod, int cycle_width)
+	void run_cosim_btor2_witness(Module *topmod, uint64_t cycle_width)
 	{
 		log_assert(tops.empty());
 		if (!multiclock && (clock.size()+clockn.size())==0)
@@ -2885,7 +2885,7 @@ struct SimWorker : SimShared
 		}
 	}
 
-	void run_cosim_yw_witness(Module *topmod, int cycle_width, int append)
+	void run_cosim_yw_witness(Module *topmod, uint64_t cycle_width, int append)
 	{
 		if (!clock.empty())
 			log_cmd_error("The -clock option is not required nor supported when reading a Yosys witness file.\n");
@@ -3238,7 +3238,7 @@ struct VCDWriter : public OutputWriter
 		}
 
 		if (!worker->timescale.empty())
-			vcdfile << stringf("$timescale 1%s $end\n", worker->timescale);
+			vcdfile << stringf("$timescale %s $end\n", worker->timescale);
 
 		worker->top->write_output_header(
 			[this](const std::string& name) { vcdfile << stringf("$scope module %s $end\n", name); },

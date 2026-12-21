@@ -1,0 +1,24 @@
+# A memory without write ports or without read ports has parameters of the minimum
+# width of 1, which is what the cell checker asks for: they are not inconsistent
+logger -expect-no-warnings
+read_verilog <<EOT
+module rom(input clk, input [3:0] a, output reg [7:0] y);
+	reg [7:0] m [0:15];
+	integer i;
+	initial for (i = 0; i < 16; i = i + 1) m[i] = i * 7;
+	always @(posedge clk) y <= m[a];
+endmodule
+
+(* keep_hierarchy *)
+module write_only(input clk, we, input [3:0] a, input [7:0] d);
+	(* keep *) reg [7:0] m [0:15];
+	always @(posedge clk) if (we) m[a] <= d;
+endmodule
+EOT
+proc
+memory_collect
+select -assert-count 1 rom/t:$mem_v2 r:WR_PORTS=0 %i
+select -assert-count 1 write_only/t:$mem_v2 r:RD_PORTS=0 %i
+memory_share
+opt_mem
+memory_map

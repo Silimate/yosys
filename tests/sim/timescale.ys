@@ -1,0 +1,20 @@
+# The $timescale of a written VCD: -timescale is written as given, and a replayed file's own is kept
+read_verilog <<EOT
+module top(input clk, output reg q);
+	always @(posedge clk) q <= ~q;
+endmodule
+EOT
+proc
+
+sim -clock clk -n 1 -zinit -timescale 1ns -vcd timescale_1ns.out top
+!grep -qxF '$timescale 1ns $end' timescale_1ns.out
+
+sim -clock clk -n 1 -zinit -timescale 10ps -vcd timescale_10ps.out top
+!grep -qxF '$timescale 10ps $end' timescale_10ps.out
+
+sim -r timescale_100ps.vcd -scope top -clock clk -zinit -vcd timescale_100ps.out -fst timescale_100ps.fst top
+!grep -qxF '$timescale 100ps $end' timescale_100ps.out
+
+# and the FST has the same timescale, so replaying it gives the same one again
+sim -r timescale_100ps.fst -scope top -clock clk -zinit -vcd timescale_100ps_fst.out top
+!grep -qxF '$timescale 100ps $end' timescale_100ps_fst.out
