@@ -8,6 +8,11 @@ module \top
   wire width 8 output 5 \u
   wire width 8 output 6 \v
   wire width 10 \q
+  wire width 8 \unused
+  process \reader
+    sync always
+      update \unused \a
+  end
   attribute \src "diff"
   cell $sub \diff
     parameter \A_SIGNED 1
@@ -44,6 +49,9 @@ module \top
 end
 EOT
 hierarchy -top top
+arith_tree -fuse-shifted-sums
+select -assert-none t:$fa
+proc
 design -save original
 arith_tree
 select -assert-none t:$fa
@@ -94,6 +102,11 @@ setparam -set MODE 1 t:child
 arith_tree -fuse-shifted-sums
 select -assert-none t:$fa
 design -load nested
+setattr -mod -set cells_not_processed 1 child
+arith_tree -fuse-shifted-sums
+select -assert-none t:$fa
+
+design -load nested
 flatten
 rename -top gold
 design -stash gold
@@ -101,6 +114,9 @@ design -load nested
 arith_tree -fuse-shifted-sums
 check -assert
 select -assert-count 2 t:$fa
+opt_hier
+opt_clean
+select -assert-none t:$sub
 flatten
 rename -top gate
 design -copy-from gold gold

@@ -1845,7 +1845,7 @@ struct ShiftedSums {
 	void collect(Module *module, int min_width)
 	{
 		auto design = module->design;
-		if (keep(module) || module->get_blackbox_attribute())
+		if (keep(module) || module->get_blackbox_attribute() || !module->processes.empty())
 			return;
 		std::vector<Cell *> adds;
 		for (auto cell : module->selected_cells()) {
@@ -1913,7 +1913,10 @@ struct ShiftedSums {
 		index(module, nullptr, sigmap);
 		for (auto cell : module->selected_cells()) {
 			auto child = design->module(cell->type);
-			if (!child || child == module || !cell->parameters.empty() || instances.count(child) == 0 || instances.at(child) != 1 ||
+			// Hierarchy can still rederive an unelaborated child and discard added ports.
+			if (!child || child == module || instances.count(child) == 0 || instances.at(child) != 1 ||
+			    !cell->parameters.empty() || module->get_bool_attribute(ID::cells_not_processed) ||
+			    child->get_bool_attribute(ID::cells_not_processed) || !child->processes.empty() ||
 			    child->get_blackbox_attribute() || child->get_bool_attribute(ID::top) || keep(cell) || keep(child))
 				continue;
 			SigMap map(child);
@@ -2184,7 +2187,10 @@ struct ArithTreePass : public Pass {
 		log("    -fuse-shifted-sums\n");
 		log("        Fold contiguous shifted slices of an add or subtract into 8-64 bit\n");
 		log("        adders, sharing low carries across up to four readers and two shifts.\n");
-		log("        With full selection, operands can cross a unique child instance.\n");
+		log("        Run after proc and hierarchy. With full selection, operands can\n");
+		log("        cross a unique child instance. Use opt_hier and opt_clean afterwards\n");
+		log("        to remove unused child outputs. The rewritten $add stays available\n");
+		log("        for chain formation. Only chains lowered into trees use -final.\n");
 		log("        Discarding unused bits can reduce X propagation.\n");
 		log("\n");
 		log("    -cell-fa\n");
