@@ -610,6 +610,40 @@ struct ModWalker
 	}
 };
 
+// SILIMATE: while it lives, cells added to the module take the src of the cells they replace
+struct SrcScope : public RTLIL::Monitor
+{
+	RTLIL::Module *module;
+	pool<std::string> src;
+	pool<RTLIL::Cell*> added;
+
+	SrcScope(RTLIL::Module *module, const std::vector<RTLIL::Cell*> &replaced) : module(module)
+	{
+		for (auto cell : replaced)
+			for (auto &s : cell->get_strpool_attribute(ID::src))
+				src.insert(s);
+		module->monitors.insert(this);
+	}
+
+	~SrcScope()
+	{
+		module->monitors.erase(this);
+		for (auto cell : added)
+			cell->add_strpool_attribute(ID::src, src);
+	}
+
+	void notify_connect(RTLIL::Cell *cell, RTLIL::IdString, const RTLIL::SigSpec &old_sig, const RTLIL::SigSpec &new_sig) override
+	{
+		// The cell's only port: the first a new cell gets, or the last one Module::remove unsets
+		if (src.empty() || GetSize(cell->connections()) != 1)
+			return;
+		if (new_sig.empty())
+			added.erase(cell);
+		else if (old_sig.empty())
+			added.insert(cell);
+	}
+};
+
 YOSYS_NAMESPACE_END
 
 #endif

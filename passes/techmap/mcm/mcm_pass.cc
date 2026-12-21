@@ -22,6 +22,7 @@
 
 #include "kernel/yosys.h"
 #include "kernel/sigtools.h"
+#include "kernel/modtools.h"
 
 #include "libs/bigint/BigUnsigned.hh"
 #include "libs/bigint/BigIntegerLibrary.hh"
@@ -276,6 +277,10 @@ struct McmWorker {
 		input.extend_u0(plan.demand.at(1), group.is_signed);
 		nodes.emplace(1, std::move(input));
 		RTLIL::Cell *cell = group.items[plan.active_items.front()].cell; // SILIMATE: Improve the naming
+		std::vector<RTLIL::Cell *> replaced; // SILIMATE: the adders keep the multipliers' provenance
+		for (int i : plan.active_items)
+			replaced.push_back(group.items[i].cell);
+		SrcScope src_scope(module, replaced);
 
 		for (auto &op : plan.ops) {
 			int width = plan.raw_width.at(op.res);

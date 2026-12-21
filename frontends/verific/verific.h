@@ -24,6 +24,7 @@
 
 #include <condition_variable>
 #include <mutex>
+#include <thread>
 
 #include "DataBase.h"
 
@@ -84,6 +85,7 @@ private:
 	static inline std::mutex mutex;
 	static inline std::condition_variable cv;
 	static inline Design *owner = nullptr;
+	static inline std::thread::id owner_thread; // SILIMATE
 };
 
 extern bool verific_import_pending;
