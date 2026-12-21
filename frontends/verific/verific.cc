@@ -108,17 +108,17 @@ YOSYS_NAMESPACE_BEGIN
 void VerificSession::begin(Design *design)
 {
 	std::unique_lock<std::mutex> lock(mutex);
-	// SILIMATE: designs share the session within a thread, as before it existed; waiting there never ends
+	// SILIMATE: in its own thread a design takes the session over; waiting there for another design never ends
 	while (owner != nullptr && owner_thread != std::this_thread::get_id())
 		cv.wait(lock);
 	owner = design;
 	owner_thread = std::this_thread::get_id();
 }
 
-std::unique_ptr<VerificSession> VerificSession::deferred_end(Design *)
+std::unique_ptr<VerificSession> VerificSession::deferred_end(Design *design)
 {
 	std::lock_guard<std::mutex> lock(mutex);
-	if (owner == nullptr || owner_thread != std::this_thread::get_id()) // SILIMATE: any design of the thread, as before the lock
+	if (owner != design)
 		return nullptr;
 	return std::make_unique<VerificSession>();
 }
