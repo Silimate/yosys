@@ -757,7 +757,7 @@ static void verific_collapse_array_element_struct(Netlist *nl, PortBus *portbus,
 
 	// SetTypeRange refuses to overwrite, so park the original under a key that no HDL identifier
 	// can collide with (Verific's leading-space convention); the netlist keeps owning it either way.
-	std::string stash = std::string(" preq_elem_struct ") + portbus->Name();
+	std::string stash = std::string(" elem_struct ") + portbus->Name();
 	if (!nl->MoveTypeRange(portbus->Name(), stash.c_str())) {
 		delete chain;
 	} else if (!nl->SetTypeRange(portbus->Name(), chain)) {
