@@ -1,0 +1,11 @@
+# SILIMATE: the adders keep the src of the multipliers they replace
+read_verilog <<EOT
+module top(input [7:0] x, output [16:0] a, output [16:0] b);
+  assign a = x * 17'd397;
+  assign b = x * 17'd505;
+endmodule
+EOT
+mcm
+select -assert-none t:$mul
+select -assert-min 2 t:$add t:$sub
+select -assert-none t:* a:src %d

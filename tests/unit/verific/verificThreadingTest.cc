@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <fstream>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -90,6 +91,35 @@ TEST(VerificThreadingTest, HierarchyOnOtherDesign)
 
 	Pass::call(&pending, "hierarchy -top top");
 	EXPECT_NE(pending.module(ID(top)), nullptr);
+
+	remove(filename.c_str());
+}
+
+// SILIMATE: a design that started a session without importing must not block the next design in its thread
+TEST(VerificThreadingTest, DesignsInOneThread)
+{
+	if (logger().empty())
+		logger().add_sink<StderrLogSink>(false);
+
+	const std::string filename = make_temp_file(get_base_tmpdir() + "/yosys_verific_XXXXXX.sv");
+	std::ofstream(filename) << design_source;
+
+	std::packaged_task<void()> task([&] {
+		RTLIL::Design first;
+		Pass::call(&first, "verific -reset_autoidx");
+
+		RTLIL::Design second;
+		Pass::call(&second, "verific -sv " + filename);
+		Pass::call(&second, "hierarchy -top top");
+		EXPECT_NE(second.module(ID(top)), nullptr);
+	});
+	auto done = task.get_future();
+	std::thread worker(std::move(task));
+	if (done.wait_for(std::chrono::minutes(5)) == std::future_status::timeout) {
+		ADD_FAILURE() << "the second design never got the Verific session";
+		std::_Exit(1); // the waiting thread cannot be joined
+	}
+	worker.join();
 
 	remove(filename.c_str());
 }

@@ -10,6 +10,7 @@
 #include "kernel/compressor_tree.h"
 #include "kernel/ff.h"
 #include "kernel/macc.h"
+#include "kernel/modtools.h"
 #include "kernel/newcelltypes.h"
 #include "kernel/sigtools.h"
 #include "kernel/yosys.h"
@@ -1754,6 +1755,9 @@ struct ArithTreeWorker {
 				y = y.extract(0, w);
 				narrowed++;
 			}
+			std::vector<Cell *> replaced(chain.begin(), chain.end()); // SILIMATE: the tree keeps their provenance
+			replaced.insert(replaced.end(), chain_fused.begin(), chain_fused.end());
+			SrcScope src_scope(module, replaced);
 			emit_tree(root, operands, y, neg_offsets);
 			for (auto mul : chain_fused)
 				fused.insert(mul);
@@ -1791,6 +1795,7 @@ struct ArithTreeWorker {
 				continue;
 			if (!has_mul && operands.size() < 3)
 				continue;
+			SrcScope src_scope(module, {cell}); // SILIMATE: the tree keeps its provenance
 			emit_tree(cell, operands, cell->getPort(ID::Y), neg_offsets);
 			to_remove.insert(cell);
 		}

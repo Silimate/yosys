@@ -7,6 +7,7 @@ EOT
 dfflibmap -liberty dfflibmap_area.lib
 clean
 
-select -assert-count 1 t:DFF_QN_X1
-select -assert-none t:DFF_Q_X4
-select -assert-count 1 t:$_NOT_
+# SILIMATE: a cell with Q beats a smaller QN-only cell plus an inverter
+select -assert-count 1 t:DFF_Q_X4
+select -assert-none t:DFF_QN_X1
+select -assert-none t:$_NOT_
