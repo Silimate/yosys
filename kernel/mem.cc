@@ -761,7 +761,9 @@ namespace {
 		Const wr_wide_continuation = is_compat ? Const(State::S0, n_wr_ports) : cell->parameters.at(ID::WR_WIDE_CONTINUATION);
 		pool<IdString> bad_params;
 		if (!is_compat) {
+			// A parameter is at least 1 bit wide, even with no ports to describe
 			auto check_param_size = [&](IdString param_name, int expected_size) {
+				expected_size = std::max(1, expected_size);
 				const Const &param = cell->parameters.at(param_name);
 				if (GetSize(param) != expected_size) {
 					log_warning("Memory cell %s.%s (%s) has inconsistent parameter %s: expected size %d, got %d\n",

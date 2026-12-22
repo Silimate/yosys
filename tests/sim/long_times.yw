@@ -1,0 +1,7 @@
+{
+  "format": "Yosys Witness Trace",
+  "generator": "tests/sim/long_times.ys",
+  "clocks": [ { "path": ["\\clk"], "edge": "posedge", "offset": 0 } ],
+  "signals": [ { "path": ["\\d"], "offset": 0, "width": 1, "init_only": false } ],
+  "steps": [ { "bits": "0" }, { "bits": "1" }, { "bits": "0" } ]
+}
