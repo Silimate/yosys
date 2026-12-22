@@ -80,13 +80,15 @@ jobs:
             gh release upload latest dist/*.whl -R silimate/yosys-wheels --clobber
           fi
 
-  # When GitHub finds no macOS runner, it cancels the job itself (the run is not cancelled) and
-  # the version never gets its wheel. Start the build again, unless a newer version has been
-  # released since: its own build adds the wheel the index serves
+  # When GitHub finds no macOS runner, it ends the job itself and the version never gets its
+  # wheel. Start the build again, unless a newer version has been released since: its own build
+  # adds the wheel the index serves. The job shows as cancelled, but its result here is abandoned,
+  # which GitHub does not document: run after any result but success, and let the script check
+  # whether the job ever got a runner
   retry:
     name: Retry when no runner was found
     needs: macos
-    if: ${{ !cancelled() && needs.macos.result == 'cancelled' && inputs.attempt < 8 }}
+    if: ${{ !cancelled() && needs.macos.result != 'success' && inputs.attempt < 8 }}
     runs-on: ubuntu-latest
     permissions:
       contents: read # gh workflow run reads the workflow's inputs
@@ -99,10 +101,10 @@ jobs:
           SHA: ${{ inputs.sha }}
           ATTEMPT: ${{ inputs.attempt }}
         run: |
-          # A job cancelled for want of a runner never got one; a build that timed out did
+          # A job that ended for want of a runner never got one; a build that broke or timed out did
           runner=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" --jq '.jobs[] | select(.name == "macOS arm64 wheel") | .runner_name')
           if [ -n "$runner" ]; then
-            echo "The build ran on $runner before it was cancelled; not retrying"
+            echo "The build ran on $runner and did not finish; not retrying"
             exit 0
           fi
           # The version and commit latest holds, which moves on with every Linux release
