@@ -415,7 +415,7 @@ struct FlattenPass : public Pass {
 		log("        modules that were removed during flattening. With this option, the\n");
 		log("        'src' attribute of a given cell is merged into all objects replacing\n");
 		log("        that cell, with multiple distinct 'src' locations separated by '|'.\n");
-		log("        With this option these 'src' locations can be found via the\n");
+		log("        Without this option these 'src' locations can be found via the\n");
 		log("        cell_src' and 'module_src' attribute of '$scopeinfo' cells.\n");
 		log("\n");
 		log("    -scopename\n");

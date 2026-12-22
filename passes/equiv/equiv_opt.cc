@@ -60,10 +60,6 @@ struct EquivOptPass:public ScriptPass
 		log("    -undef\n");
 		log("        enable modelling of undef states during equiv_induct.\n");
 		log("\n");
-		log("    -ignore-unknown-cells\n");
-		log("        do not check the internals of unknown (blackbox) cells during\n");
-		log("        equiv_induct.\n");
-		log("\n");
 		log("    -nocells\n");
 		log("        Do not check for equivalent cells, just wires.\n");
 		log("\n");

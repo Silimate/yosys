@@ -23,8 +23,12 @@ select -assert-none t:CC_MULT t:CC_BUFG t:CC_DFF %% t:* %D
 design -load read
 hierarchy -top mul_unsigned_sync
 proc
-# SILIMATE: REMOVED -assert BECAUSE FAILING!!!
-equiv_opt -async2sync -map +/gatemate/cells_sim.v synth_gatemate -noiopad # equivalency check
+# SILIMATE: our names leave equiv_make no match points at the input registers, so induction can't
+# prove this with -assert; check a miter from reset instead, as fsm.ys does
+equiv_opt -run :prove -map +/gatemate/cells_sim.v synth_gatemate -noiopad # equivalency check
+async2sync
+miter -equiv -make_assert -flatten gold gate miter
+sat -verify -prove-asserts -show-public -set-at 1 in_rst 1 -seq 8 -prove-skip 1 miter
 design -load postopt # load the post-opt design (otherwise equiv_opt loads the pre-opt design)
 cd mul_unsigned_sync # Constrain all select calls below inside the top module
 select -assert-count 1 t:CC_MULT
@@ -36,8 +40,11 @@ select -assert-none t:CC_MULT t:CC_BUFG t:CC_LUT4 t:CC_DFF %% t:* %D
 design -load read
 hierarchy -top mul_unsigned_sync
 proc
-# SILIMATE: REMOVED -assert BECAUSE FAILING!!!
-equiv_opt -async2sync -map +/gatemate/cells_sim.v synth_gatemate -noiopad -luttree # equivalency check
+# SILIMATE: a miter in place of -assert, as above
+equiv_opt -run :prove -map +/gatemate/cells_sim.v synth_gatemate -noiopad -luttree # equivalency check
+async2sync
+miter -equiv -make_assert -flatten gold gate miter
+sat -verify -prove-asserts -show-public -set-at 1 in_rst 1 -seq 8 -prove-skip 1 miter
 design -load postopt # load the post-opt design (otherwise equiv_opt loads the pre-opt design)
 cd mul_unsigned_sync # Constrain all select calls below inside the top module
 select -assert-count 1 t:CC_MULT

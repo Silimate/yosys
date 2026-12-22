@@ -16,10 +16,9 @@ cd fsm # Constrain all select calls below inside the top module
 
 select -assert-count 1 t:CC_BUFG
 select -assert-count 6 t:CC_DFF
-# SILIMATE: upstream caps each LUT size (CC_LUT2 <= 3, CC_LUT3 <= 5, CC_LUT4 <= 7). Our cell
-# names change the order ABC sees the logic in, which moves LUTs between sizes (4/6/6 or 6/1/8),
-# so cap the total instead
-select -assert-max 16 t:CC_LUT2 t:CC_LUT3 t:CC_LUT4 %u
+select -assert-max 6 t:CC_LUT2
+select -assert-max 6 t:CC_LUT3
+select -assert-max 9 t:CC_LUT4
 select -assert-none t:CC_BUFG t:CC_DFF t:CC_LUT2 t:CC_LUT3 t:CC_LUT4 %% t:* %D
 
 design -load orig
@@ -33,14 +32,15 @@ sat -verify -prove-asserts -show-public -set-at 1 in_reset 1 -seq 20 -prove-skip
 design -load postopt # load the post-opt design (otherwise equiv_opt loads the pre-opt design)
 cd fsm # Constrain all select calls below inside the top module
 
-# SILIMATE: commented because counts are different
-# select -assert-count 1 t:CC_BUFG
-# select -assert-count 6 t:CC_DFF
-# select -assert-max 2 t:CC_LUT1
-# select -assert-max 14 t:CC_L2T4
-# select -assert-max 5 t:CC_L2T5
-# select -assert-max 1 t:CC_MX2
-# select -assert-none t:CC_BUFG t:CC_DFF t:CC_LUT1 t:CC_LUT2 t:CC_L2T4 t:CC_L2T5 t:CC_MX2 %% t:* %D
+select -assert-count 1 t:CC_BUFG
+select -assert-count 6 t:CC_DFF
+select -assert-max 4 t:CC_LUT1
+select -assert-max 1 t:CC_LUT2
+# SILIMATE: upstream caps these at 16 and 6. Our cell names change the order ABC sees the logic in,
+# which moves LUTs between the two (7 and 7), so cap the total instead
+select -assert-max 22 t:CC_L2T4 t:CC_L2T5 %u
+select -assert-max 3 t:CC_MX2
+select -assert-none t:CC_BUFG t:CC_DFF t:CC_LUT1 t:CC_LUT2 t:CC_L2T4 t:CC_L2T5 t:CC_MX2 %% t:* %D
 
 design -load orig
 
@@ -53,11 +53,10 @@ sat -verify -prove-asserts -show-public -set-at 1 in_reset 1 -seq 20 -prove-skip
 design -load postopt # load the post-opt design (otherwise equiv_opt loads the pre-opt design)
 cd fsm # Constrain all select calls below inside the top module
 
-# SILIMATE: commented because counts are different
-# select -assert-count 1 t:CC_BUFG
-# select -assert-count 6 t:CC_DFF
-# select -assert-count 2 t:CC_LUT2
-# select -assert-count 9 t:CC_L2T4
-# select -assert-count 6 t:CC_L2T5
-# select -assert-count 1 t:CC_MX2
-# select -assert-none t:CC_BUFG t:CC_DFF t:CC_LUT2 t:CC_L2T4 t:CC_L2T5 t:CC_MX2 %% t:* %D
+select -assert-count 1 t:CC_BUFG
+select -assert-count 6 t:CC_DFF
+select -assert-count 0 t:CC_LUT2
+select -assert-count 6 t:CC_L2T4
+select -assert-count 8 t:CC_L2T5
+select -assert-count 1 t:CC_MX2
+select -assert-none t:CC_BUFG t:CC_DFF t:CC_LUT2 t:CC_L2T4 t:CC_L2T5 t:CC_MX2 %% t:* %D
