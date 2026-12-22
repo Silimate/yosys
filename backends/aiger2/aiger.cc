@@ -1647,15 +1647,40 @@ struct XAigerWriter : AigerWriter {
 	}
 
 	// a kept $buf only means anything on its CI bits, so the mapping replaces
-	// whatever drove the rest
+	// whatever drove the rest. A keep wire gets every bit back from the mapping
+	// (keepwire), so its buffer lets go of those bits rather than tie them to x:
+	// that would leave the bit driven twice, and opt_clean resolves such a
+	// conflict with the constant.
 	void prune_kept_cells(const pool<Wire *> &to_remove)
 	{
+		std::vector<Cell *> emptied;
 		for (auto cell : keep_cells) {
 			SigSpec sig_a = cell->getPort(ID::A);
-			for (auto &bit : sig_a)
-				if (bit.wire && to_remove.count(bit.wire))
+			SigSpec sig_y = cell->getPort(ID::Y);
+			SigSpec new_a, new_y;
+			for (int i = 0; i < GetSize(sig_a); i++) {
+				SigBit bit = sig_a[i];
+				if (bit.wire && to_remove.count(bit.wire)) {
+					if (sig_y[i].wire && is_keep_po(sig_y[i].wire))
+						continue;
 					bit = State::Sx;
-			cell->setPort(ID::A, sig_a);
+				}
+				new_a.append(bit);
+				new_y.append(sig_y[i]);
+			}
+			if (new_y.empty()) {
+				emptied.push_back(cell);
+				continue;
+			}
+			if (GetSize(new_y) != GetSize(sig_y)) {
+				cell->setPort(ID::Y, new_y);
+				cell->setParam(ID::WIDTH, GetSize(new_y));
+			}
+			cell->setPort(ID::A, new_a);
+		}
+		for (auto cell : emptied) {
+			keep_cells.erase(cell);
+			top->remove(cell);
 		}
 	}
 
