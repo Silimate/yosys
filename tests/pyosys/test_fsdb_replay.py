@@ -57,9 +57,23 @@ else:
     assert list(ys.FsdbChanges(str(waveform), [2], 10)) == [(0, 2, "xz"), (10, 2, "10")]
     # A selection larger than a pipe buffer still reaches the reader whole.
     assert list(ys.FsdbChanges(str(waveform), [2] * 100000, 10)) == [(0, 2, "xz"), (10, 2, "10")]
+    # The same with no stdin of our own for the first pipe to stay clear of.
+    stdin = os.dup(0)
+    os.close(0)
+    try:
+        assert list(ys.FsdbChanges(str(waveform), [2], 10)) == [(0, 2, "xz"), (10, 2, "10")]
+    finally:
+        os.dup2(stdin, 0)
+    # A packed union's members are one signal, which its own name finds too; a struct's are not.
+    header += [["var", 3, "dut.u", "a[3:0]", 4, True], ["var", 3, "dut.u", "b[3:0]", 4, True],
+               ["var", 4, "dut.s", "c", 1, True], ["var", 5, "dut.s", "d", 1, True]]
     header[0][-1] = "100"
     waveform.write_text(json.dumps([header, events]))
-    assert ys.Waveform(str(waveform)).end == 100
+    recording = ys.Waveform(str(waveform))
+    assert recording.end == 100
+    assert [(var.id, var.scope, var.name, var.width) for var in recording][2:] == [
+        (3, "dut.u", "a[3:0]", 4), (3, "dut.u", "b[3:0]", 4), (3, "dut", "u", 4),
+        (4, "dut.s", "c", 1), (5, "dut.s", "d", 1)]
     fixtures = Path(__file__).resolve().parents[1] / "sim"
     vcd = fixtures / "activity_window_base.vcd"
     variables = {}

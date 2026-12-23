@@ -41,14 +41,16 @@ WaveformStream::WaveformStream(Command args, const std::vector<uint32_t> &handle
 
 	int in[2] = {-1, -1}, fds[2] = {-1, -1};
 	int err = pipe(in) || pipe(fds) ? errno : 0;
+	// The reader inherits only its stdin and stdout, so no pipe may already be one of those
+	for (int *end : {&in[0], &in[1], &fds[0], &fds[1]}) {
+		int fd = *end;
+		*end = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+		close(fd);
+	}
 	posix_spawn_file_actions_t actions;
 	if (!err && !(err = posix_spawn_file_actions_init(&actions))) {
 		if (!(err = posix_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO)) &&
-		    !(err = posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO)) &&
-		    !(err = posix_spawn_file_actions_addclose(&actions, fds[0])) &&
-		    !(err = posix_spawn_file_actions_addclose(&actions, fds[1])) &&
-		    !(err = posix_spawn_file_actions_addclose(&actions, in[0])) &&
-		    !(err = posix_spawn_file_actions_addclose(&actions, in[1])))
+		    !(err = posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO)))
 			err = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
 		posix_spawn_file_actions_destroy(&actions);
 	}
@@ -70,7 +72,6 @@ WaveformStream::WaveformStream(Command args, const std::vector<uint32_t> &handle
 	}
 	signal(SIGPIPE, sigpipe);
 	close(in[1]);
-	fcntl(fds[0], F_SETFD, FD_CLOEXEC);
 	out = fdopen(fds[0], "r");
 	log_assert(out);
 }

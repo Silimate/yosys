@@ -171,6 +171,18 @@ void FstData::readExternalHeader(FstIndex &idx)
 	WaveformStream stream({"--header", idx.fst_path});
 	std::string line, error;
 	bool got_time = false;
+	FstVar first{}; // of the scope being read, with how many of its signals have the same id
+	int same = 0, count = 0;
+	auto finish_scope = [&] {
+		// As in extractVarNames: a scope whose signals are all the same one is a packed union
+		size_t dot = first.scope.rfind('.');
+		if (count > 1 && same == count && dot != std::string::npos) {
+			first.name = first.scope.substr(dot + 1);
+			first.scope.erase(dot);
+			first.is_alias = true;
+			registerVar(idx, first);
+		}
+	};
 	while (stream.line(line)) {
 		auto row = json11::Json::parse(line, error).array_items();
 		if (row.size() == 4 && row[0] == "time") {
@@ -183,11 +195,19 @@ void FstData::readExternalHeader(FstIndex &idx)
 			FstVar var{id, remove_spaces(row[3].string_value()), idx.handle_to_var.count(id) != 0,
 			           row[5].bool_value(), row[2].string_value(), row[4].int_value()};
 			normalize_brackets(var.scope);
+			if (var.scope != first.scope) {
+				finish_scope();
+				first = var;
+				same = count = 0;
+			}
+			count++;
+			same += var.id == first.id;
 			registerVar(idx, var);
 			idx.max_handle = std::max(idx.max_handle, var.id);
 		} else
 			throw std::runtime_error("Invalid waveform header record: " + line);
 	}
+	finish_scope();
 	if (!got_time) throw std::runtime_error("Missing waveform time range");
 }
 
