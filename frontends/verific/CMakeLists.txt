@@ -52,13 +52,26 @@ if (YOSYS_ENABLE_VERIFIC)
 	list(APPEND verific_data_files
 		include/frontends/verific/verific.h verific.h
 		include/frontends/verific/rtl_bind.h rtl_bind.h
+		include/frontends/verific/verific_clocking.h verific_clocking.h
+		include/frontends/verific/verific_importer.h verific_importer.h
 	)
 endif()
 
 yosys_frontend(verific
+	read.cc
 	verific.cc
 	verific.h
 	rtl_bind.h
+	verific_pass.cc
+	$<${YOSYS_ENABLE_VERIFIC}:verific_clocking.cc>
+	$<${YOSYS_ENABLE_VERIFIC}:verific_clocking.h>
+	$<${YOSYS_ENABLE_VERIFIC}:verific_command.cc>
+	$<${YOSYS_ENABLE_VERIFIC}:verific_command.h>
+	$<${YOSYS_ENABLE_VERIFIC}:verific_dump.cc>
+	$<${YOSYS_ENABLE_VERIFIC}:verific_dump.h>
+	$<${YOSYS_ENABLE_VERIFIC}:verific_extnets.cc>
+	$<${YOSYS_ENABLE_VERIFIC}:verific_importer.cc>
+	$<${YOSYS_ENABLE_VERIFIC}:verific_importer.h>
 	$<${YOSYS_ENABLE_VERIFIC}:verificsva.cc>
 	$<${YOSYS_ENABLE_VERIFIC}:rtl_bind.cc>
 	$<${YOSYS_ENABLE_VERIFIC}:param_ports.cc>

@@ -66,33 +66,33 @@ void gen_dffsr_complex(RTLIL::Module *mod, RTLIL::SigSpec sig_d, RTLIL::SigSpec 
 	for (auto it = async_rules.crbegin(); it != async_rules.crend(); it++)
 	{
 		const auto& [sync_value, rule] = *it;
-		const auto pos_trig = rule->type == RTLIL::SyncType::ST1 ? rule->signal : mod->Not(NEW_ID, rule->signal);
+		const auto pos_trig = rule->type == RTLIL::SyncType::ST1 ? rule->signal : mod->Not(mod->uniquify(proc->name.str() + "_trig_not"), rule->signal); // SILIMATE: Improve the naming
 
 		// If pos_trig is true, we have priority at this point in the tree so
 		// set a bit if sync_value has a set bit. Otherwise, defer to the rest
 		// of the priority tree
-		sig_sr_set = mod->Mux(NEW_ID, sig_sr_set, sync_value, pos_trig);
+		sig_sr_set = mod->Mux(mod->uniquify(proc->name.str() + "_set_mux"), sig_sr_set, sync_value, pos_trig); // SILIMATE: Improve the naming
 
 		// Same deal with clear bit
-		const auto sync_value_inv = mod->Not(NEW_ID, sync_value);
-		sig_sr_clr = mod->Mux(NEW_ID, sig_sr_clr, sync_value_inv, pos_trig);
+		const auto sync_value_inv = mod->Not(mod->uniquify(proc->name.str() + "_rstval_not"), sync_value); // SILIMATE: Improve the naming
+		sig_sr_clr = mod->Mux(mod->uniquify(proc->name.str() + "_clr_mux"), sig_sr_clr, sync_value_inv, pos_trig); // SILIMATE: Improve the naming
 	}
 
 	std::stringstream sstr;
-	sstr << "$procdff$" << (autoidx++);
+	sstr << "$procdff$" << (mod->twines().next_autoidx());
 
 	RTLIL::Cell *cell = mod->addDffsr(sstr.str(), clk, sig_sr_set, sig_sr_clr, sig_d, sig_q, clk_polarity);
 	cell->attributes = proc->attributes;
 
 	log("  created %s cell `%s' with %s edge clock and multiple level-sensitive resets.\n",
-			cell->type.c_str(), cell->name.c_str(), clk_polarity ? "positive" : "negative");
+			cell->type, cell->name, clk_polarity ? "positive" : "negative");
 }
 
 void gen_aldff(RTLIL::Module *mod, RTLIL::SigSpec sig_in, RTLIL::SigSpec sig_set, RTLIL::SigSpec sig_out,
 		bool clk_polarity, bool set_polarity, RTLIL::SigSpec clk, RTLIL::SigSpec set, RTLIL::Process *proc)
 {
 	std::stringstream sstr;
-	sstr << "$procdff$" << (autoidx++);
+	sstr << "$procdff$" << (mod->twines().next_autoidx());
 
 	RTLIL::Cell *cell = mod->addCell(sstr.str(), ID($aldff));
 	cell->attributes = proc->attributes;
@@ -114,7 +114,7 @@ void gen_dff(RTLIL::Module *mod, RTLIL::SigSpec sig_in, RTLIL::Const val_rst, RT
 		bool clk_polarity, bool arst_polarity, RTLIL::SigSpec clk, RTLIL::SigSpec *arst, RTLIL::Process *proc)
 {
 	std::stringstream sstr;
-	sstr << "$procdff$" << (autoidx++);
+	sstr << "$procdff$" << (mod->twines().next_autoidx());
 
 	RTLIL::Cell *cell = mod->addCell(sstr.str(), clk.empty() ? ID($ff) : arst ? ID($adff) : ID($dff));
 	cell->attributes = proc->attributes;
@@ -155,7 +155,7 @@ void proc_dff(RTLIL::Module *mod, RTLIL::Process *proc, ConstEval &ce)
 			break;
 
 		log("Creating register for signal `%s.%s' using process `%s.%s'.\n",
-				mod->name.c_str(), log_signal(sig), mod->name.c_str(), proc->name.c_str());
+				mod->name, log_signal(sig), mod->name, proc->name);
 
 		RTLIL::SigSpec insig = RTLIL::SigSpec(RTLIL::State::Sz, sig.size());
 		RTLIL::SyncRule *sync_edge = NULL;
@@ -218,12 +218,12 @@ void proc_dff(RTLIL::Module *mod, RTLIL::Process *proc, ConstEval &ce)
 			// (with appropriate negation)
 			RTLIL::SigSpec triggers;
 			for (const auto &[_, it] : async_rules)
-				triggers.append(it->type == RTLIL::SyncType::ST1 ? it->signal : mod->Not(NEW_ID, it->signal));
+				triggers.append(it->type == RTLIL::SyncType::ST1 ? it->signal : mod->Not(mod->uniquify(proc->name.str() + "_trig_not"), it->signal)); // SILIMATE: Improve the naming
 
 			// Put this into the dummy sync rule so it can be treated the same
 			// as ones coming from the module
 			single_async_rule.type = RTLIL::SyncType::ST1;
-			single_async_rule.signal = mod->ReduceOr(NEW_ID, triggers);
+			single_async_rule.signal = mod->ReduceOr(mod->uniquify(proc->name.str() + "_trig_or"), triggers); // SILIMATE: Improve the naming
 			single_async_rule.actions.push_back(RTLIL::SigSig(sig, rstval));
 
 			// Replace existing rules with this new rule
@@ -240,9 +240,9 @@ void proc_dff(RTLIL::Module *mod, RTLIL::Process *proc, ConstEval &ce)
 		if (async_rules.size() == 1 && async_rules.front().first == sig) {
 			const auto& [_, rule] = async_rules.front();
 			if (rule->type == RTLIL::SyncType::ST1)
-				insig = mod->Mux(NEW_ID, insig, sig, rule->signal);
+				insig = mod->Mux(mod->uniquify(proc->name.str() + "_hold_mux"), insig, sig, rule->signal); // SILIMATE: Improve the naming
 			else
-				insig = mod->Mux(NEW_ID, sig, insig, rule->signal);
+				insig = mod->Mux(mod->uniquify(proc->name.str() + "_hold_mux"), sig, insig, rule->signal); // SILIMATE: Improve the naming
 
 			async_rules.clear();
 		}

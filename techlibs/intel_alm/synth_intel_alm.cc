@@ -29,6 +29,25 @@ PRIVATE_NAMESPACE_BEGIN
 struct SynthIntelALMPass : public ScriptPass {
 	SynthIntelALMPass() : ScriptPass("synth_intel_alm", "synthesis for ALM-based Intel (Altera) FPGAs.") {}
 
+	void on_register() override
+	{
+		target_register.emplace("intel_alm", Target{
+			"Intel (Altera) ALM-based",
+			{
+				{"cyclonev", {
+					"Cyclone V",
+					{ "+/intel_alm/cyclonev/cells_sim.v",
+					  "+/intel_alm/common/alm_sim.v",
+					  "+/intel_alm/common/dff_sim.v",
+					  "+/intel_alm/common/dsp_sim.v",
+					  "+/intel_alm/common/mem_sim.v",
+					  "+/intel_alm/common/misc_sim.v",
+					}
+				}}
+			}
+		});
+	}
+
 	void help() override
 	{
 		//   |---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|
@@ -170,12 +189,12 @@ struct SynthIntelALMPass : public ScriptPass {
 		if (check_label("begin")) {
 			if (family_opt == "cyclonev")
 				run(stringf("read_verilog -sv -lib +/intel_alm/%s/cells_sim.v", family_opt));
-			run(stringf("read_verilog -specify -lib -D %s +/intel_alm/common/alm_sim.v", family_opt));
-			run(stringf("read_verilog -specify -lib -D %s +/intel_alm/common/dff_sim.v", family_opt));
-			run(stringf("read_verilog -specify -lib -D %s +/intel_alm/common/dsp_sim.v", family_opt));
-			run(stringf("read_verilog -specify -lib -D %s +/intel_alm/common/mem_sim.v", family_opt));
-			run(stringf("read_verilog -specify -lib -D %s +/intel_alm/common/misc_sim.v", family_opt));
-			run(stringf("read_verilog -specify -lib -D %s -icells +/intel_alm/common/abc9_model.v", family_opt));
+			run(stringf("read_verilog -specify -DTIMING=1 -lib -D %s +/intel_alm/common/alm_sim.v", family_opt));
+			run(stringf("read_verilog -specify -DTIMING=1 -lib -D %s +/intel_alm/common/dff_sim.v", family_opt));
+			run(stringf("read_verilog -specify -DTIMING=1 -lib -D %s +/intel_alm/common/dsp_sim.v", family_opt));
+			run(stringf("read_verilog -specify -DTIMING=1 -lib -D %s +/intel_alm/common/mem_sim.v", family_opt));
+			run(stringf("read_verilog -specify -DTIMING=1 -lib -D %s +/intel_alm/common/misc_sim.v", family_opt));
+			run(stringf("read_verilog -specify -DTIMING=1 -lib -D %s -icells +/intel_alm/common/abc9_model.v", family_opt));
 			// Misc and common cells
 			run("read_verilog -lib +/intel/common/altpll_bb.v");
 			run("read_verilog -lib +/intel_alm/common/megafunction_bb.v");

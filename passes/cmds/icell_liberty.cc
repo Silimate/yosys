@@ -50,31 +50,31 @@ struct LibertyStubber {
 		auto base_name = base->name.str().substr(1);
 		auto derived_name = derived->name.str().substr(1);
 
-		FfTypeData ffType(base_name);
+		FfTypeData ffType(base->name);
 		LibertyItemizer i(f);
 
 		if (ffType.has_gclk) {
-			log_warning("Formal flip flop %s can't be modeled\n", base_name.c_str());
+			log_warning("Formal flip flop %s can't be modeled\n", base_name);
 			return;
 		}
 		if (ffType.has_ce) {
-			log_warning("DFFE %s can't be modeled\n", base_name.c_str());
+			log_warning("DFFE %s can't be modeled\n", base_name);
 			return;
 		}
 
 		f << "\tcell (\"" << derived_name << "\") {\n";
-		auto& base_type = ct.cell_types[base_name];
+		auto& base_type = ct.cell_types[base->name];
 		i.indent = 3;
 		auto sorted_ports = derived->ports;
 		// Hack for CLK and C coming before Q does
-		auto cmp = [](IdString l, IdString r) { return l.str() < r.str(); };
+		auto cmp = [derived](IdString l, IdString r) { return derived->twines().str(l) < derived->twines().str(r); };
 		std::sort(sorted_ports.begin(), sorted_ports.end(), cmp);
 		std::string clock_pin_name = "";
 		for (auto x : sorted_ports) {
-			std::string port_name = x.unescape();
+			std::string port_name = derived->twines().unescaped_str(x);
 			bool is_input = base_type.inputs.count(x);
 			bool is_output = base_type.outputs.count(x);
-			f << "\t\tpin (" << x.unescape() << ") {\n";
+			f << "\t\tpin (" << port_name << ") {\n";
 			if (is_input && !is_output) {
 				i.item("direction", "input");
 			} else if (!is_input && is_output) {
@@ -119,20 +119,21 @@ struct LibertyStubber {
 	{
 		auto base_name = base->name.str().substr(1);
 		auto derived_name = derived->name.str().substr(1);
-		if (!ct.cell_types.count(base_name)) {
-			log_debug("skip skeleton for %s\n", base_name.c_str());
+		if (!ct.cell_types.count(base->name)) {
+			log_debug("skip skeleton for %s\n", base_name);
 			return;
 		}
 
-		if (StaticCellTypes::categories.is_ff(base_name))
+		if (StaticCellTypes::categories.is_ff(base->name))
 			return liberty_flop(base, derived, f);
 
-		auto& base_type = ct.cell_types[base_name];
+		auto& base_type = ct.cell_types[base->name];
 		f << "\tcell (\"" << derived_name << "\") {\n";
 		for (auto x : derived->ports) {
+			std::string port_name = derived->twines().unescaped_str(x);
 			bool is_input = base_type.inputs.count(x);
 			bool is_output = base_type.outputs.count(x);
-			f << "\t\tpin (" << x.unescape() << ") {\n";
+			f << "\t\tpin (" << port_name << ") {\n";
 			if (is_input && !is_output) {
 				f << "\t\t\tdirection : input;\n";
 			} else if (!is_input && is_output) {
@@ -178,7 +179,7 @@ struct IcellLiberty : Pass {
 		if (liberty_filename.size()) {
 			liberty_file->open(liberty_filename.c_str());
 			if (liberty_file->fail()) {
-				log_cmd_error("Can't open file `%s' for writing: %s\n", liberty_filename.c_str(), strerror(errno));
+				log_cmd_error("Can't open file `%s' for writing: %s\n", liberty_filename, strerror(errno));
 			}
 		}
 
@@ -193,9 +194,10 @@ struct IcellLiberty : Pass {
 				if (!inst_module || !inst_module->get_blackbox_attribute())
 					continue;
 				Module *base = inst_module;
-				if (!done.count(base->name)) {
+				IdString base_name_id = base->name;
+				if (!done.count(base_name_id)) {
 					stubber.liberty_cell(base, base, *liberty_file);
-					done.insert(base->name);
+					done.insert(base_name_id);
 				}
 			}
 		}

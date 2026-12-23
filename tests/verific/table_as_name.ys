@@ -1,0 +1,5 @@
+# table is a name outside a UDP; between primitive and endprimitive it still starts the UDP's table
+verific -sv table_as_name.sv
+verific -import top
+flatten
+sat -verify -prove y y_ref -prove z z_ref top

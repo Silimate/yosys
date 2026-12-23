@@ -1,9 +1,7 @@
 #include "kernel/yosys_config.h"
 #ifdef YOSYS_ENABLE_TCL
 
-#include "kernel/register.h"
-#include "kernel/rtlil.h"
-#include "kernel/log.h"
+#include "kernel/yosys.h"
 #include <tcl.h>
 #include <list>
 #include <optional>
@@ -159,7 +157,7 @@ struct SdcObjects {
 			design_cells.push_back(std::make_pair(path, cell));
 			for (auto& pin : cell->connections()) {
 				IdString pin_name = pin.first;
-				std::string pin_name_sdc = path + "/" + pin.first.str().substr(1);
+				std::string pin_name_sdc = path + "/" + design->twines().unescaped_str(pin.first);
 				design_pins.push_back(std::make_pair(pin_name_sdc, std::make_pair(cell, pin_name)));
 			}
 			if (auto sub_mod = mod->design->module(cell->type)) {
@@ -177,12 +175,20 @@ struct SdcObjects {
 			RTLIL::Wire *wire = top->wire(port);
 			if (!wire) {
 				// This should not be possible. See https://github.com/YosysHQ/yosys/pull/5594#issue-3791198573
-				log_error("Port %s doesn't exist\n", port.unescape());
+				log_error("Port %s doesn't exist\n", PooledName(design, port).unescape());
 			}
-			design_ports.push_back(std::make_pair(port.str().substr(1), wire));
+			design_ports.push_back(std::make_pair(design->twines().unescaped_str(port), wire));
 		}
+	}
+	// SILIMATE: list every object at every instance path only for the queries that match
+	// against the list; an exact query walks its own path instead (find_exact)
+	bool sniffed = false;
+	void sniff_design() {
+		if (sniffed)
+			return;
+		sniffed = true;
 		std::list<std::string> hierarchy{};
-		sniff_module(hierarchy, top);
+		sniff_module(hierarchy, design->top_module());
 	}
 	~SdcObjects() = default;
 
@@ -220,48 +226,48 @@ struct SdcObjects {
 		constrained_nets.sort();
 		// log("Design ports:\n");
 		// for (auto name : design_ports) {
-		// 	log("\t%s\n", name.c_str());
+		// 	log("\t%s\n", name);
 		// }
 		// log("Design cells:\n");
 		// for (auto [name, cell] : design_cells) {
 		// 	(void)cell;
-		// 	log("\t%s\n", name.c_str());
+		// 	log("\t%s\n", name);
 		// }
 		// log("Design pins:\n");
 		// for (auto [name, pin] : design_pins) {
 		// 	(void)pin;
-		// 	log("\t%s\n", name.c_str());
+		// 	log("\t%s\n", name);
 		// }
 		// log("Design nets:\n");
 		// for (auto [name, net] : design_nets) {
 		// 	(void)net;
-		// 	log("\t%s\n", name.c_str());
+		// 	log("\t%s\n", name);
 		// }
 		// log("\n");
 		log("Constrained ports:\n");
 		for (auto [ref, bits] : constrained_ports) {
 			auto [name, port] = ref;
 			(void)port;
-			log("\t%s\n", name.c_str());
+			log("\t%s\n", name);
 			bits.dump();
 		}
 		log("Constrained cells:\n");
 		for (auto& [name, cell] : constrained_cells) {
 			(void)cell;
-			log("\t%s\n", name.c_str());
+			log("\t%s\n", name);
 		}
 		log("Constrained pins:\n");
 		for (auto& [ref, bits] : constrained_pins) {
 			auto [name, pin] = ref;
 			(void)pin;
-			log("\t%s\n", name.c_str());
+			log("\t%s\n", name);
 			bits.dump();
 		}
 		log("Constrained nets:\n");
 		for (auto& [ref, bits] : constrained_nets) {
 			auto [name, net] = ref;
 			(void)net;
-			log("\t%s\n", name.c_str());
+			log("\t%s\n", name);
 			bits.dump();
 		}
 		log("\n");
@@ -295,7 +301,7 @@ struct SdcObjects {
 				Module* type = design->module(cell->type);
 				if (type && !type->get_blackbox_attribute(true)) {
 					cell->set_bool_attribute(ID::keep_hierarchy);
-					log("Keeping %s.%s: the SDC names its pin %s.\n", log_id(cell->module), log_id(cell), ref.first);
+					log("Keeping %s.%s: the SDC names its pin %s.\n", cell->module, cell, ref.first);
 				}
 			}
 			for (auto& [ref, _] : objects->constrained_nets) {
@@ -319,7 +325,7 @@ struct SdcObjects {
 		dict<SigBit, State> tied;
 		for (auto& [wire, bits, value] : logic_constants) {
 			if (!wire->port_input || wire->port_output) {
-				log_warning("set_logic on %s skipped: only input ports can be tied.\n", log_id(wire));
+				log_warning("set_logic on %s skipped: only input ports can be tied.\n", wire);
 				continue;
 			}
 			// The SDC numbers bits as the HDL declares them ([7:4], [0:3]), not by RTLIL offset
@@ -331,7 +337,7 @@ struct SdcObjects {
 				if (bits.bits[idx]) {
 					int offset = wire->from_hdl_index(idx);
 					if (offset == INT_MIN)
-						log_warning("set_logic on %s[%zu] skipped: no such bit.\n", log_id(wire), idx);
+						log_warning("set_logic on %s[%zu] skipped: no such bit.\n", wire, idx);
 					else
 						offsets.push_back(offset);
 				}
@@ -341,7 +347,7 @@ struct SdcObjects {
 		if (tied.empty())
 			return;
 		if (!top->processes.empty())
-			log_warning("Module %s has processes, which keep reading the tied ports; run proc first.\n", log_id(top));
+			log_warning("Module %s has processes, which keep reading the tied ports; run proc first.\n", top);
 		auto tie = [&](const SigSpec& sig) {
 			SigSpec out;
 			for (auto bit : sig)
@@ -380,12 +386,18 @@ struct MatchConfig {
 		hier(hierarchical_flag ? FLAT : TREE) { }
 };
 
+// SILIMATE: where a pattern's bit index starts: its last '[', and only if the pattern ends in ']'.
+// gen[0].x[0] is bit 0 of gen[0].x, while gen[0].x and gen[0].u/y name whole objects
+static size_t bit_index_pos(const std::string& pat) {
+	return pat.empty() || pat.back() != ']' ? std::string::npos : pat.rfind('[');
+}
+
 static std::pair<bool, BitSelection> matches(std::string name, const std::string& pat, const MatchConfig& config) {
 	(void)config;
 	bool got_bit_index = false;;
 	int bit_idx;
 	std::string pat_base = pat;
-	size_t pos = pat.rfind('[');
+	size_t pos = bit_index_pos(pat); // SILIMATE: only a bracket that ends the pattern
 	if (pos != std::string::npos) {
 		got_bit_index = true;
 		pat_base = pat.substr(0, pos);
@@ -393,7 +405,7 @@ static std::pair<bool, BitSelection> matches(std::string name, const std::string
 		for (auto c : bit_selector)
 			if (!std::isdigit(c))
 				log_error("Unsupported bit selector %s in SDC pattern %s\n",
-							bit_selector.c_str(), pat.c_str());
+							bit_selector, pat);
 		bit_idx = std::stoi(bit_selector);
 
 	}
@@ -504,7 +516,7 @@ static size_t get_node_count(Tcl_Interp* interp) {
 	std::string idx(idx_raw);
 	for (auto c : idx)
 		if (!std::isdigit(c))
-			log_error("sdc_call_index non-numeric value %s\n", idx.c_str());
+			log_error("sdc_call_index non-numeric value %s\n", idx);
 	return std::stoi(idx);
 }
 
@@ -620,6 +632,72 @@ find_matching(U objects, const MatchConfig& config, const std::vector<std::strin
 			}
 		}
 		if (!found)
+			log_warning("No matches in design for %s %s\n", obj_type, pat);
+	}
+	return resolved;
+}
+
+// SILIMATE: the public id an SDC name stands for, if any: sniff_module skips $ names, and no id
+// is empty or holds a space or control character (looking one up would stop the pass)
+static std::optional<IdString> sdc_id(Design* design, const std::string& name) {
+	if (name.empty())
+		return std::nullopt;
+	for (char ch : name)
+		if ((unsigned)ch <= (unsigned)' ')
+			return std::nullopt;
+	IdString id = design->twines().find("\\" + name);
+	return id.empty() ? std::nullopt : std::optional(id);
+}
+
+// SILIMATE: each (module, offset) an instance path from the top reaches in path. From mod at
+// from, a '/' either ends an instance name or is part of one (flattened names such as a/b)
+static void path_ends(Design* design, Module* mod, const std::string& path, size_t from,
+		std::vector<std::pair<Module*, size_t>>& ends) {
+	if (std::find(ends.begin(), ends.end(), std::make_pair(mod, from)) != ends.end())
+		return; // reached by another split of the path
+	ends.push_back({mod, from});
+	for (size_t s = path.find('/', from); s != std::string::npos; s = path.find('/', s + 1)) {
+		auto id = sdc_id(design, path.substr(from, s - from));
+		Cell* cell = id ? mod->cell(*id) : nullptr;
+		if (Module* sub = cell ? design->module(cell->type) : nullptr)
+			path_ends(design, sub, path, s + 1, ends);
+	}
+}
+
+// SILIMATE: the net, and the pins (of any cell), that path names from an end (mod, from)
+static void objects_at(Module* mod, const std::string& path, size_t from, std::vector<Wire*>& found) {
+	auto id = sdc_id(mod->design, path.substr(from));
+	if (Wire* wire = id ? mod->wire(*id) : nullptr)
+		found.push_back(wire);
+}
+static void objects_at(Module* mod, const std::string& path, size_t from, std::vector<SdcObjects::CellPin>& found) {
+	for (size_t s = path.find('/', from); s != std::string::npos; s = path.find('/', s + 1)) {
+		auto cell_id = sdc_id(mod->design, path.substr(from, s - from));
+		auto port_id = sdc_id(mod->design, path.substr(s + 1));
+		Cell* cell = cell_id && port_id ? mod->cell(*cell_id) : nullptr;
+		if (cell && cell->hasPort(*port_id))
+			found.push_back(std::make_pair(cell, *port_id));
+	}
+}
+
+// SILIMATE: under an exact flag, resolve each pattern by walking its path from the top module, at
+// a cost that doesn't grow with the design. Gives what find_matching gives on the listed design.
+template <typename T>
+std::vector<std::tuple<std::string, T, BitSelection>>
+find_exact(Design* design, const MatchConfig& config, const std::vector<std::string> &patterns, const char* obj_type)
+{
+	std::vector<std::tuple<std::string, T, BitSelection>> resolved;
+	for (auto pat : patterns) {
+		std::string path = pat.substr(0, bit_index_pos(pat));
+		BitSelection bits = matches(path, pat, config).second;
+		std::vector<std::pair<Module*, size_t>> ends;
+		path_ends(design, design->top_module(), path, 0, ends);
+		std::vector<T> found;
+		for (auto [mod, from] : ends)
+			objects_at(mod, path, from, found);
+		for (auto& obj : found)
+			resolved.push_back(std::make_tuple(path, obj, bits));
+		if (found.empty())
 			log_warning("No matches in design for %s %s\n", obj_type, pat.c_str());
 	}
 	return resolved;
@@ -635,7 +713,7 @@ struct TclOpts {
 		if (expected == arg) {
 			if (!std::find_if(legals.begin(), legals.end(),
 					[&opt_name](const char* str) { return opt_name == str; }))
-				log_cmd_error("Illegal argument %s for %s.\n", expected.c_str(), name);
+				log_cmd_error("Illegal argument %s for %s.\n", expected, name);
 			return true;
 		}
 		return false;
@@ -724,8 +802,14 @@ static int sdc_get_pins_cmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_O
 
 	MatchConfig config(opts.regexp_flag, opts.nocase_flag, opts.hierarchical_flag);
 	std::vector<std::tuple<std::string, SdcObjects::CellPin, BitSelection>> resolved;
-	const auto& pins = objects->design_pins;
-	resolved = find_matching<SdcObjects::CellPin, decltype(pins)>(pins, config, opts.patterns, "pin");
+	// SILIMATE: an exact query walks its paths; only the others need the design listed
+	if (!objects->exact_flag.empty()) {
+		resolved = find_exact<SdcObjects::CellPin>(objects->design, config, opts.patterns, "pin");
+	} else {
+		objects->sniff_design();
+		const auto& pins = objects->design_pins;
+		resolved = find_matching<SdcObjects::CellPin, decltype(pins)>(pins, config, opts.patterns, "pin");
+	}
 
 	// SILIMATE: record the pins, as get_nets records nets
 	if (objects->collect_mode != SdcObjects::CollectMode::FullConstraint)
@@ -736,7 +820,8 @@ static int sdc_get_pins_cmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_O
 
 // SILIMATE: whether every argument is a list of exact names, each with at most one numeric
 // bit index: what a getter resolves without flags, wildcards or ranges. As in matches(), only
-// the last bracket is a bit index, so a generate block's name (gen[0].x[0]) is exact.
+// a last bracket that ends the pattern is a bit index, so a generate block's name (gen[0].x[0],
+// gen[0].u/y) is exact.
 static bool exact_query(int objc, Tcl_Obj* const objv[]) {
 	for (int i = 1; i < objc; i++) {
 		YS_Tcl_Size count;
@@ -745,11 +830,10 @@ static bool exact_query(int objc, Tcl_Obj* const objv[]) {
 			return false;
 		for (YS_Tcl_Size j = 0; j < count; j++) {
 			std::string pat = Tcl_GetString(elems[j]);
-			size_t open = pat.rfind('[');
+			size_t open = bit_index_pos(pat);
 			std::string index = open == std::string::npos ? "0" : pat.substr(open + 1, pat.size() - open - 2);
 			if (pat.empty() || pat[0] == '-' || pat.find_first_of("*?") != std::string::npos ||
-					(open != std::string::npos && pat.back() != ']') || index.empty() ||
-					index.find_first_not_of("0123456789") != std::string::npos)
+					index.empty() || index.find_first_not_of("0123456789") != std::string::npos)
 				return false;
 		}
 	}
@@ -857,8 +941,14 @@ static int sdc_get_nets_cmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_O
 
 	MatchConfig config(opts.regexp_flag, opts.nocase_flag, false);
 	std::vector<std::tuple<std::string, Wire*, BitSelection>> resolved;
-	const auto& ports = objects->design_nets;
-	resolved = find_matching<Wire*, decltype(ports)>(ports, config, opts.patterns, "net");
+	// SILIMATE: an exact query walks its paths; only the others need the design listed
+	if (!objects->exact_flag.empty()) {
+		resolved = find_exact<Wire*>(objects->design, config, opts.patterns, "net");
+	} else {
+		objects->sniff_design();
+		const auto& ports = objects->design_nets;
+		resolved = find_matching<Wire*, decltype(ports)>(ports, config, opts.patterns, "net");
+	}
 
 	for (auto [name, wire, matching_bits] : resolved) {
 		if (objects->collect_mode != SdcObjects::CollectMode::FullConstraint)
@@ -904,6 +994,9 @@ public:
 
 // Also see TclPass
 struct SdcPass : public Pass {
+	SdcPass() : Pass("sdc", "Read an SDC file") {
+		internal();
+	}
 	void help() override
 	{
 		//   |---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|
@@ -939,7 +1032,6 @@ struct SdcPass : public Pass {
 		log("        reads. Can be given more than once.\n");
 		log("\n");
 	}
-	SdcPass() : Pass("sdc", "Read an SDC file") { }
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override {
 		log_header(design, "Executing SDC pass.\n");
 		log_experimental("sdc");
@@ -1003,7 +1095,7 @@ struct SdcPass : public Pass {
 			log_cmd_error("SDC interpreter returned an error in stub preamble file: %s\n", Tcl_GetStringResult(interp));
 		for (auto path : stubs_paths)
 			if (Tcl_EvalFile(interp, path.c_str()) != TCL_OK)
-				log_cmd_error("SDC interpreter returned an error in OpenSTA stub file %s: %s\n", path.c_str(), Tcl_GetStringResult(interp));
+				log_cmd_error("SDC interpreter returned an error in OpenSTA stub file %s: %s\n", path, Tcl_GetStringResult(interp));
 		// SILIMATE: after the stubs, so a stub file cannot shadow them
 		if (constants_mode)
 			for (auto cmd : {"set_logic_zero", "set_logic_one"})

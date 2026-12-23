@@ -467,7 +467,7 @@ struct OptBalanceTreeWorker {
 			return false;
 
 		log_debug("  Creating sliced add tree for %s with %d summands and %d cells...\n",
-				log_id(head_cell), GetSize(summands), GetSize(cluster));
+				head_cell, GetSize(summands), GetSize(cluster));
 
 		SigSpec tree_output = create_balanced_tree(summands, ID($add), head_cell);
 		SigSpec head_output = sigmap(head_cell->getPort(ID::Y));
@@ -760,7 +760,7 @@ struct OptBalanceTreePass : public Pass {
 
 		// Log stats
 		for (auto cell_type : cell_types)
-			log("Converted %d %s cells into trees.\n", cell_count[cell_type], cell_type.unescape());
+			log("Converted %d %s cells into trees.\n", cell_count[cell_type], PooledName(design, cell_type).unescape());
 		if (std::find(cell_types.begin(), cell_types.end(), ID($add)) != cell_types.end())
 			log("Converted %d sliced $add chains into trees.\n", sliced_add_count);
 

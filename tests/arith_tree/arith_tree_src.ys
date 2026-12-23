@@ -1,0 +1,25 @@
+# SILIMATE: the tree keeps the src of the cells it replaces
+read_verilog <<EOT
+module chain(input [7:0] a, b, c, d, output [7:0] y);
+	assign y = a + b + c + d;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+arith_tree -final prefix
+select -assert-none t:$add
+select -assert-min 2 t:$fa
+select -assert-none t:* a:src %d
+design -reset
+
+read_verilog <<EOT
+module macc(input [7:0] a, b, c, output [15:0] y);
+	assign y = a * b + c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+alumacc
+arith_tree -final prefix
+select -assert-none t:$macc t:$macc_v2
+select -assert-none t:* a:src %d

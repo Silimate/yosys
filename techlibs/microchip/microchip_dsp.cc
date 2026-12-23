@@ -16,20 +16,18 @@ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 */
 
-#include "kernel/sigtools.h"
 #include "kernel/yosys.h"
+#include "techlibs/microchip/microchip_dsp.h"
+#include "techlibs/microchip/microchip_dsp_CREG.h"
+#include "techlibs/microchip/microchip_dsp_cascade.h"
 #include <deque>
 
 USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
 
-#include "techlibs/microchip/microchip_dsp_CREG_pm.h"
-#include "techlibs/microchip/microchip_dsp_cascade_pm.h"
-#include "techlibs/microchip/microchip_dsp_pm.h"
-
-void microchip_dsp_pack(microchip_dsp_pm &pm)
+void microchip_dsp_pack(MicrochipDspPack &pm, const MicrochipDspPack::Match &m)
 {
-	auto &st = pm.st_microchip_dsp_pack;
+	MicrochipDspPack::Match st = m;
 
 	log("Analysing %s.%s for Microchip MACC_PA packing.\n", pm.module, st.dsp);
 
@@ -40,13 +38,17 @@ void microchip_dsp_pack(microchip_dsp_pm &pm)
 		log("  static PASUB preadder %s (%s)\n", st.preAdderStatic, st.preAdderStatic->type.unescape());
 		bool D_SIGNED = st.preAdderStatic->getParam(ID::B_SIGNED).as_bool();
 		bool B_SIGNED = st.preAdderStatic->getParam(ID::A_SIGNED).as_bool();
-		st.sigB.extend_u0(18, B_SIGNED);
-		st.sigD.extend_u0(18, D_SIGNED);
+		// The pre-adder inputs, before the A, B and D registers: those are
+		// folded in below, as on the path without a pre-adder.
+		SigSpec B = pm.sigmap(st.preAdderStatic->getPort(ID::A));
+		SigSpec D = pm.sigmap(st.preAdderStatic->getPort(ID::B));
+		B.extend_u0(18, B_SIGNED);
+		D.extend_u0(18, D_SIGNED);
 		if (st.moveBtoA) {
-			cell->setPort(ID::A, st.sigA); // if pre-adder feeds into A, original sigB will be moved to port A
+			cell->setPort(ID::A, pm.sigmap(cell->getPort(ID::B))); // if pre-adder feeds into A, original B will be moved to port A
 		}
-		cell->setPort(ID::B, st.sigB);
-		cell->setPort(ID::D, st.sigD);
+		cell->setPort(ID::B, B);
+		cell->setPort(ID::D, D);
 		// MACC_PA supports both addition and subtraction with the pre-adder.
 		//   Affects the sign of the 'D' port.
 		if (st.preAdderStatic->type == ID($add))
@@ -93,7 +95,7 @@ void microchip_dsp_pack(microchip_dsp_pm &pm)
 
 			if (!A.empty())
 				A.replace(Q, D);
-			if (rstport != IdString()) {
+			if (rstport != IdString::Null) {
 				if (ff->type.in(ID($sdff), ID($sdffe))) {
 					SigSpec srst = ff->getPort(ID::SRST);
 					bool rstpol_n = !ff->getParam(ID::SRST_POLARITY).as_bool();
@@ -121,16 +123,6 @@ void microchip_dsp_pack(microchip_dsp_pm &pm)
 
 			// bypass set to 0
 			cell->setPort(bypass, State::S0);
-
-			for (auto c : Q.chunks()) {
-				auto it = c.wire->attributes.find(ID::init);
-				if (it == c.wire->attributes.end())
-					continue;
-				for (int i = c.offset; i < c.offset + c.width; i++) {
-					log_assert(it->second[i] == State::S0 || it->second[i] == State::Sx);
-					it->second.set(i, State::Sx);
-				}
-			}
 		};
 
 		// NOTE: flops are not autoremoved because it is possible that they
@@ -165,6 +157,15 @@ void microchip_dsp_pack(microchip_dsp_pm &pm)
 		if (st.ffP) {
 			SigSpec P; // unused
 			f(P, st.ffP, ID(P_EN), ID(P_SRST_N), ID(P_BYPASS));
+			// The DSP drives these bits now and powers up as 0. Input
+			// registers keep their init: their FF stays in the fabric.
+			for (auto bit : st.sigP) {
+				auto it = bit.wire->attributes.find(ID::init);
+				if (it == bit.wire->attributes.end())
+					continue;
+				log_assert(it->second[bit.offset] == State::S0 || it->second[bit.offset] == State::Sx);
+				it->second.set(bit.offset, State::Sx);
+			}
 			st.ffP->connections_.at(ID::Q).replace(st.sigP, pm.module->addWire(NEW_ID, GetSize(st.sigP)));
 		}
 
@@ -186,14 +187,12 @@ void microchip_dsp_pack(microchip_dsp_pm &pm)
 		P.append(pm.module->addWire(NEW_ID, 48 - GetSize(P)));
 	cell->setPort(ID::P, P);
 
-	pm.blacklist(cell);
+	pm.denylist(cell);
 }
 
 // For packing cascaded DSPs
-void microchip_dsp_packC(microchip_dsp_CREG_pm &pm)
+void microchip_dsp_packC(MicrochipDspPackC &pm, const MicrochipDspPackC::Match &st)
 {
-	auto &st = pm.st_microchip_dsp_packC;
-
 	log_debug("Analysing %s.%s for Microchip DSP packing (REG_C).\n", pm.module, st.dsp);
 	log_debug("ffC:        %s\n", st.ffC ? st.ffC->name.unescape() : "--");
 
@@ -209,7 +208,7 @@ void microchip_dsp_packC(microchip_dsp_CREG_pm &pm)
 			SigSpec Q = pm.sigmap(ff->getPort(ID::Q));
 			if (!A.empty())
 				A.replace(Q, D);
-			if (rstport != IdString()) {
+			if (rstport != IdString::Null) {
 				if (ff->type.in(ID($sdff), ID($sdffe))) {
 					SigSpec srst = ff->getPort(ID::SRST);
 					bool rstpol_n = !ff->getParam(ID::SRST_POLARITY).as_bool();
@@ -237,16 +236,6 @@ void microchip_dsp_packC(microchip_dsp_CREG_pm &pm)
 
 			// bypass set to 0
 			cell->setPort(bypass, State::S0);
-
-			for (auto c : Q.chunks()) {
-				auto it = c.wire->attributes.find(ID::init);
-				if (it == c.wire->attributes.end())
-					continue;
-				for (int i = c.offset; i < c.offset + c.width; i++) {
-					log_assert(it->second[i] == State::S0 || it->second[i] == State::Sx);
-					it->second.set(i, State::Sx);
-				}
-			}
 		};
 
 		if (st.ffC) {
@@ -268,7 +257,7 @@ void microchip_dsp_packC(microchip_dsp_CREG_pm &pm)
 		log("\n");
 	}
 
-	pm.blacklist(cell);
+	pm.denylist(cell);
 }
 
 struct MicrochipDspPass : public Pass {
@@ -333,8 +322,8 @@ struct MicrochipDspPass : public Pass {
 				//   check for an accumulator pattern based on whether
 				//   a post-adder and PREG are both present AND
 				//   if PREG feeds into this post-adder.
-				microchip_dsp_pm pm(module, module->selected_cells());
-				pm.run_microchip_dsp_pack(microchip_dsp_pack);
+				MatchContext ctx(module);
+				MicrochipDspPack(ctx, module->selected_cells()).run(microchip_dsp_pack);
 			}
 
 			// Separating out CREG packing is necessary since there
@@ -346,14 +335,14 @@ struct MicrochipDspPass : public Pass {
 			//   PREG of an upstream DSP that had not been visited
 			//   yet
 			{
-				microchip_dsp_CREG_pm pm(module, module->selected_cells());
-				pm.run_microchip_dsp_packC(microchip_dsp_packC);
+				MatchContext ctx(module);
+				MicrochipDspPackC(ctx, module->selected_cells()).run(microchip_dsp_packC);
 			}
 
 			// Lastly, identify and utilise PCOUT -> PCIN chains
 			{
-				microchip_dsp_cascade_pm pm(module, module->selected_cells());
-				pm.run_microchip_dsp_cascade();
+				MatchContext ctx(module);
+				MicrochipDspCascade(ctx, module->selected_cells()).run();
 			}
 		}
 	}

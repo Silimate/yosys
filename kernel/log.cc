@@ -35,6 +35,8 @@
 #include <stdarg.h>
 #include <vector>
 #include <list>
+#include <chrono>
+#include <regex>
 
 YOSYS_NAMESPACE_BEGIN
 
@@ -46,17 +48,40 @@ LogManager &logger()
 	return instance;
 }
 
-std::chrono::steady_clock::time_point LogManager::get_initial_time() const
+struct LogManager::Patterns
+{
+	struct LogExpectedItem
+	{
+		LogExpectedItem(const std::regex &pat, int expected) :
+				pattern(pat), expected_count(expected), current_count(0) {}
+		LogExpectedItem() : expected_count(0), current_count(0) {}
+
+		std::regex pattern;
+		int expected_count;
+		int current_count;
+	};
+
+	std::vector<std::regex> warn_regexes, nowarn_regexes, werror_regexes;
+	dict<std::string, LogExpectedItem> expect_log, expect_warning, expect_error;
+	dict<std::string, LogExpectedItem> expect_prefix_log, expect_prefix_warning, expect_prefix_error;
+};
+
+LogManager::LogManager() : pat(std::make_unique<Patterns>()) {}
+LogManager::~LogManager() = default;
+
+void LogManager::add_warn(std::string pattern) { pat->warn_regexes.push_back(YS_REGEX_COMPILE(pattern)); }
+void LogManager::add_nowarn(std::string pattern) { pat->nowarn_regexes.push_back(YS_REGEX_COMPILE(pattern)); }
+void LogManager::add_werror(std::string pattern) { pat->werror_regexes.push_back(YS_REGEX_COMPILE(pattern)); }
+bool LogManager::expects_error() { return (pat->expect_error.size() + pat->expect_prefix_error.size()) > 0; }
+
+static int64_t log_elapsed_us()
 {
 	static const auto initial_time = std::chrono::steady_clock::now();
-	return initial_time;
+	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - initial_time).count();
 }
 
 void (*log_error_atexit)() = nullptr;
 void (*log_verific_callback)(int msg_type, const char *message_id, LogSourceLocation src, const char *msg) = nullptr;
-
-// TODO: remove when log_id is removed
-vector<char*> log_id_cache;
 
 static bool next_print_log = true;
 
@@ -135,7 +160,7 @@ LogMessage::LogMessage(LogSeverity severity, LogSourceLocation src, std::string_
 	prefix(prefix),
 	format(format),
 	message(message),
-	timestamp(std::chrono::steady_clock::now()),
+	timestamp_us(log_elapsed_us()),
 	src(src)
 {
 	std::string time_str;
@@ -143,9 +168,7 @@ LogMessage::LogMessage(LogSeverity severity, LogSourceLocation src, std::string_
 	{
 		if (next_print_log) {
 			next_print_log = false;
-			auto elapsed = std::chrono::steady_clock::now() - logger().get_initial_time();
-			auto us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed);
-			time_str += stringf("[%05d.%06d] ", int(us.count() / 1'000'000),int(us.count() % 1'000'000));
+			time_str += stringf("[%05d.%06d] ", int(timestamp_us / 1'000'000), int(timestamp_us % 1'000'000));
 		}
 
 		if (!format.empty() && format.back() == '\n')
@@ -159,13 +182,6 @@ LogMessage::LogMessage(LogSeverity severity, LogSourceLocation src, std::string_
 	}
 	std::string loc = !src.filename.empty() ? stringf("%s:%d: ", src.filename, src.start_line) : "";
 	cached_msg = stringf("%s%s%s%s", time_str, loc, prefix, message);
-}
-
-static void log_id_cache_clear()
-{
-	for (auto p : log_id_cache)
-		free(p);
-	log_id_cache.clear();
 }
 
 void LogManager::logv_string(LogSeverity severity, LogSourceLocation src, std::string_view prefix, std::string_view format, std::string str_in) {
@@ -210,7 +226,7 @@ void LogManager::logv_string(LogSeverity severity, LogSourceLocation src, std::s
 	{
 		warn_regex_recusion_guard = true;
 
-		if (warn_regexes.empty() && expect_log.empty() && expect_prefix_log.empty())
+		if (pat->warn_regexes.empty() && pat->expect_log.empty() && pat->expect_prefix_log.empty())
 		{
 			linebuffer.clear();
 		}
@@ -219,11 +235,11 @@ void LogManager::logv_string(LogSeverity severity, LogSourceLocation src, std::s
 			linebuffer += str;
 
 			if (!linebuffer.empty() && linebuffer.back() == '\n') {
-				for (auto &re : warn_regexes)
+				for (auto &re : pat->warn_regexes)
 					if (std::regex_search(linebuffer, re))
 						log_warning("Found log message matching -W regex:\n%s", str);
 
-				for (auto &[_, item] : expect_log)
+				for (auto &[_, item] : pat->expect_log)
 					if (std::regex_search(linebuffer, item.pattern))
 						item.current_count++;
 
@@ -237,7 +253,8 @@ void LogManager::logv_string(LogSeverity severity, LogSourceLocation src, std::s
 
 void LogManager::formatted_string(LogSeverity severity, LogSourceLocation src, std::string_view prefix, std::string_view format, std::string str)
 {
-	log_assert(!Multithreading::active());
+	std::lock_guard<std::recursive_mutex> lock(mutex);
+	log_assert(sinks.empty() || !Multithreading::active());
 
 	if (make_debug && !is_debug(1))
 		return;
@@ -246,7 +263,8 @@ void LogManager::formatted_string(LogSeverity severity, LogSourceLocation src, s
 
 void LogManager::formatted_header(RTLIL::Design *design, std::string_view format, std::string str)
 {
-	log_assert(!Multithreading::active());
+	std::lock_guard<std::recursive_mutex> lock(mutex);
+	log_assert(sinks.empty() || !Multithreading::active());
 
 	spacer();
 	if (header_count.size() > 0)
@@ -270,22 +288,19 @@ void LogManager::formatted_header(RTLIL::Design *design, std::string_view format
 	if (hdump.count(header_id) && design != nullptr)
 		for (auto &filename : hdump.at(header_id)) {
 			log("Dumping current design to '%s'.\n", filename);
-			if (yosys_xtrace)
-				IdString::xtrace_db_dump();
 			Pass::call(design, {"dump", "-o", filename});
-			if (yosys_xtrace)
-				log("#X# -- end of dump --\n");
 		}
 	log_stderr_sink_forced = false;
 }
 
 void LogManager::formatted_warning(LogSourceLocation src, std::string_view prefix, std::string_view format, std::string message)
 {
-	log_assert(!Multithreading::active());
+	std::lock_guard<std::recursive_mutex> lock(mutex);
+	log_assert(sinks.empty() || !Multithreading::active());
 
 	bool suppressed = false;
 
-	for (auto &re : nowarn_regexes)
+	for (auto &re : pat->nowarn_regexes)
 		if (std::regex_search(message, re))
 			suppressed = true;
 
@@ -299,19 +314,19 @@ void LogManager::formatted_warning(LogSourceLocation src, std::string_view prefi
 		int bak_make_debug = make_debug;
 		make_debug = 0;
 
-		for (auto &re : werror_regexes)
+		for (auto &re : pat->werror_regexes)
 			if (std::regex_search(message, re))
 				formatted_error(src, "ERROR: ", format, message);
 
 		bool warning_match = false;
-		for (auto &[_, item] : expect_warning)
+		for (auto &[_, item] : pat->expect_warning)
 			if (std::regex_search(message, item.pattern)) {
 				item.current_count++;
 				warning_match = true;
 			}
 
 		std::string pattern = loc + string(prefix) + message;
-		for (auto &[_, item] : expect_prefix_warning)
+		for (auto &[_, item] : pat->expect_prefix_warning)
 			if (std::regex_search(pattern, item.pattern)) {
 				item.current_count++;
 				warning_match = true;
@@ -337,15 +352,17 @@ void LogManager::formatted_warning(LogSourceLocation src, std::string_view prefi
 }
 
 void LogManager::suppressed() {
+	std::lock_guard<std::recursive_mutex> lock(mutex);
 	if (debug_suppressed && !make_debug) {
 		constexpr const char* format = "<suppressed ~%d debug messages>\n";
-		logv_string(LogSeverity::Info, LogSourceLocation{}, {}, format, stringf(format, debug_suppressed));
+		logv_string(LogSeverity::Info, LogSourceLocation{}, {}, format, stringf(format, debug_suppressed.load()));
 		debug_suppressed = 0;
 	}
 }
 
 void LogManager::error_with_prefix(LogSeverity severity, LogSourceLocation src, std::string_view prefix, std::string_view format, std::string message)
 {
+	std::lock_guard<std::recursive_mutex> lock(mutex);
 	int bak_make_debug = make_debug;
 	make_debug = 0;
 	if (severity == LogSeverity::Error)
@@ -356,13 +373,13 @@ void LogManager::error_with_prefix(LogSeverity severity, LogSourceLocation src, 
 
 	make_debug = bak_make_debug;
 
-	for (auto &[_, item] : expect_error)
+	for (auto &[_, item] : pat->expect_error)
 		if (std::regex_search(message, item.pattern))
 			item.current_count++;
 
 	std::string loc = !src.filename.empty() ? stringf("%s:%d: ", src.filename, src.start_line) : "";
 	std::string pattern = loc + string(prefix) + message;
-	for (auto &[_, item] : expect_prefix_error)
+	for (auto &[_, item] : pat->expect_prefix_error)
 		if (std::regex_search(pattern, item.pattern))
 			item.current_count++;
 
@@ -398,6 +415,7 @@ void LogManager::formatted_nonfatal_error(LogSourceLocation src, std::string_vie
 
 void LogManager::add_experimental(const std::string &str)
 {
+	std::lock_guard<std::recursive_mutex> lock(mutex);
 	if (experimental_ignored.count(str) == 0 && experimental.count(str) == 0) {
 		log_warning("Feature '%s' is experimental.\n", str);
 		experimental.insert(str);
@@ -406,6 +424,7 @@ void LogManager::add_experimental(const std::string &str)
 
 void LogManager::add_deprecated(const std::string &feature, const std::string &earliest_removal)
 {
+	std::lock_guard<std::recursive_mutex> lock(mutex);
 	if (deprecated.count(feature) == 0) {
 		if (earliest_removal.empty())
 			log_warning("Feature '%s' is deprecated.\n", feature);
@@ -415,9 +434,9 @@ void LogManager::add_deprecated(const std::string &feature, const std::string &e
 	}
 }
 
-void log_assert_failure(const char *expr, const char *file, int line)
+void log_assert_failure(const char *expr, source_location location)
 {
-	log_error("Assert `%s' failed in %s:%d.\n", expr, file, line);
+	log_error("Assert `%s' failed in %s:%d.\n", expr, location.file_name(), location.line());
 }
 
 void log_abort_internal(const char *file, int line)
@@ -433,6 +452,7 @@ void log_yosys_abort_message(std::string_view file, int line, std::string_view f
 void LogManager::formatted_cmd_error(std::string_view format, std::string message)
 {
 	if (cmd_error_throw) {
+		std::lock_guard<std::recursive_mutex> lock(mutex);
 		formatted_string(LogSeverity::Error, LogSourceLocation{}, "ERROR: ", format, message);
 		flush();
 
@@ -444,19 +464,27 @@ void LogManager::formatted_cmd_error(std::string_view format, std::string messag
 
 void LogManager::spacer()
 {
+	std::lock_guard<std::recursive_mutex> lock(mutex);
 	if (newline_count < 2) log("\n");
 	if (newline_count < 2) log("\n");
 }
 
+void LogManager::clear_original()
+{
+	std::lock_guard<std::recursive_mutex> lock(mutex);
+	std::erase_if(sinks, [](const auto &sink) { return dynamic_cast<LogSinkRef *>(sink.get()) != nullptr; });
+}
+
 void LogManager::push()
 {
+	std::lock_guard<std::recursive_mutex> lock(mutex);
 	header_count.push_back(0);
 }
 
 void LogManager::pop()
 {
+	std::lock_guard<std::recursive_mutex> lock(mutex);
 	header_count.pop_back();
-	log_id_cache_clear();
 	flush();
 }
 
@@ -561,12 +589,18 @@ void LogManager::reset_stack()
 {
 	while (header_count.size() > 1)
 		header_count.pop_back();
-	log_id_cache_clear();
 	flush();
 }
 
 void log_dump_val_worker(RTLIL::IdString v) {
-	log("%s", v.unescape());
+	if (v == IdString::Null)
+		log("(null)");
+	else if (ID::is_static(v))
+		log("%s", ID::unescaped_str(v));
+	else if (yosys_design && yosys_design->twines().is_live(v))
+		log("%s", yosys_design->twines().unescaped_str(v));
+	else
+		log("%s", v.handle_token());
 }
 
 void log_dump_val_worker(RTLIL::SigSpec v) {
@@ -580,7 +614,7 @@ void log_dump_val_worker(RTLIL::State v) {
 std::string log_signal(const RTLIL::SigSpec &sig, bool autoint)
 {
 	std::stringstream buf;
-	RTLIL_BACKEND::dump_sigspec(buf, sig, autoint);
+	RTLIL_BACKEND::dump_sigspec(buf, sig, autoint, RTLIL_BACKEND::DumpMode::Readable);
 	return buf.str();
 }
 
@@ -592,56 +626,63 @@ std::string log_const(const RTLIL::Const &value, bool autoint)
 	return "\"" + value.decode_string() + "\"";
 }
 
-const char *log_id(const RTLIL::IdString &str)
+void LogManager::log_lines(std::string_view text, LogSeverity severity)
 {
-	std::string unescaped = str.unescape();
-	log_id_cache.push_back(strdup(unescaped.c_str()));
-	return log_id_cache.back();
+	log_assert(severity == LogSeverity::Debug || severity == LogSeverity::Comment || severity == LogSeverity::Info);
+	std::lock_guard<std::recursive_mutex> lock(mutex);
+	while (!text.empty()) {
+		size_t pos = text.find('\n');
+		std::string_view line = text.substr(0, pos);
+		logger().formatted_string(severity, LogSourceLocation{}, {}, "%s\n", std::string(line) + "\n");
+		if (pos == std::string_view::npos)
+			break;
+		text = text.substr(pos + 1);
+	}
 }
 
 void log_module(RTLIL::Module *module, std::string indent)
 {
 	std::stringstream buf;
-	RTLIL_BACKEND::dump_module(buf, indent, module, module->design, false);
-	log("%s", buf.str());
+	RTLIL_BACKEND::dump_module(buf, indent, module, module->design, false, true, false, RTLIL_BACKEND::DumpMode::Readable);
+	log_lines(buf.str());
 }
 
 void log_cell(RTLIL::Cell *cell, std::string indent)
 {
 	std::stringstream buf;
-	RTLIL_BACKEND::dump_cell(buf, indent, cell);
-	log("%s", buf.str());
+	RTLIL_BACKEND::dump_cell(buf, indent, cell, cell->module ? cell->module->design : nullptr, RTLIL_BACKEND::DumpMode::Readable);
+	log_lines(buf.str());
 }
 
 void log_wire(RTLIL::Wire *wire, std::string indent)
 {
 	std::stringstream buf;
-	RTLIL_BACKEND::dump_wire(buf, indent, wire);
-	log("%s", buf.str());
+	RTLIL_BACKEND::dump_wire(buf, indent, wire, wire->module ? wire->module->design : nullptr, RTLIL_BACKEND::DumpMode::Readable);
+	log_lines(buf.str());
 }
 
 void LogManager::check_expected()
 {
 	// copy out all of the expected logs so that they cannot be re-checked
 	// or match against themselves
-	dict<std::string, LogExpectedItem> expect_log_copy, expect_warning_copy, expect_error_copy;
-	dict<std::string, LogExpectedItem> expect_prefix_log_copy, expect_prefix_warning_copy, expect_prefix_error_copy;
-	std::swap(expect_warning_copy, expect_warning);
-	std::swap(expect_log_copy, expect_log);
-	std::swap(expect_error_copy, expect_error);
-	std::swap(expect_prefix_warning_copy, expect_prefix_warning);
-	std::swap(expect_prefix_log_copy, expect_prefix_log);
-	std::swap(expect_prefix_error_copy, expect_prefix_error);
+	dict<std::string, Patterns::LogExpectedItem> expect_log_copy, expect_warning_copy, expect_error_copy;
+	dict<std::string, Patterns::LogExpectedItem> expect_prefix_log_copy, expect_prefix_warning_copy, expect_prefix_error_copy;
+	std::swap(expect_warning_copy, pat->expect_warning);
+	std::swap(expect_log_copy, pat->expect_log);
+	std::swap(expect_error_copy, pat->expect_error);
+	std::swap(expect_prefix_warning_copy, pat->expect_prefix_warning);
+	std::swap(expect_prefix_log_copy, pat->expect_prefix_log);
+	std::swap(expect_prefix_error_copy, pat->expect_prefix_error);
 
-	auto check = [&](const std::string kind, std::string pattern, LogExpectedItem item) {
+	auto check = [&](const std::string kind, std::string pattern, Patterns::LogExpectedItem item) {
 		if (item.current_count == 0) {
-			warn_regexes.clear();
+			pat->warn_regexes.clear();
 			log_error("Expected %s pattern '%s' not found !\n", kind, pattern);
 		}
 		if (item.current_count != item.expected_count) {
-			warn_regexes.clear();
+			pat->warn_regexes.clear();
 			log_error("Expected %s pattern '%s' found %d time(s), instead of %d time(s) !\n",
-				kind.c_str(), pattern.c_str(), item.current_count, item.expected_count);
+				kind, pattern, item.current_count, item.expected_count);
 		}
 	};
 
@@ -654,9 +695,9 @@ void LogManager::check_expected()
 	for (auto &[pattern, item] : expect_prefix_log_copy)
 		check("prefixed log", pattern, item);
 
-	auto check_err = [&](const std::string kind, std::string pattern, LogExpectedItem item) {
+	auto check_err = [&](const std::string kind, std::string pattern, Patterns::LogExpectedItem item) {
 		if (item.current_count == item.expected_count) {
-			warn_regexes.clear();
+			pat->warn_regexes.clear();
 			log("Expected %s pattern '%s' found !!!\n", kind, pattern);
 			yosys_shutdown();
 			#if defined(_MSC_VER)
@@ -665,7 +706,7 @@ void LogManager::check_expected()
 				_Exit(0);
 			#endif
 		} else {
-			warn_regexes.clear();
+			pat->warn_regexes.clear();
 			log_error("Expected %s pattern '%s' not found !\n", kind, pattern);
 		}
 	};
@@ -685,17 +726,17 @@ void LogManager::report_unexpected_error()
 void LogManager::add_expect(std::string type, std::string pattern, int count)
 {
 	if (type == "error")
-		expect_error[pattern] = LogExpectedItem(YS_REGEX_COMPILE(pattern), count);
+		pat->expect_error[pattern] = Patterns::LogExpectedItem(YS_REGEX_COMPILE(pattern), count);
 	else if (type == "prefix-error")
-		expect_prefix_error[pattern] = LogExpectedItem(YS_REGEX_COMPILE(pattern), count);
+		pat->expect_prefix_error[pattern] = Patterns::LogExpectedItem(YS_REGEX_COMPILE(pattern), count);
 	else if (type == "warning")
-		expect_warning[pattern] = LogExpectedItem(YS_REGEX_COMPILE(pattern), count);
+		pat->expect_warning[pattern] = Patterns::LogExpectedItem(YS_REGEX_COMPILE(pattern), count);
 	else if (type == "prefix-warning")
-		expect_prefix_warning[pattern] = LogExpectedItem(YS_REGEX_COMPILE(pattern), count);
+		pat->expect_prefix_warning[pattern] = Patterns::LogExpectedItem(YS_REGEX_COMPILE(pattern), count);
 	else if (type == "log")
-		expect_log[pattern] = LogExpectedItem(YS_REGEX_COMPILE(pattern), count);
+		pat->expect_log[pattern] = Patterns::LogExpectedItem(YS_REGEX_COMPILE(pattern), count);
 	else if (type == "prefix-log")
-		expect_prefix_log[pattern] = LogExpectedItem(YS_REGEX_COMPILE(pattern), count);
+		pat->expect_prefix_log[pattern] = Patterns::LogExpectedItem(YS_REGEX_COMPILE(pattern), count);
 	else log_abort();
 }
 

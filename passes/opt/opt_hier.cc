@@ -101,14 +101,14 @@ struct ModuleIndex {
 
 		bool changed = false;
 		for (auto &[port_name, value] : instantiation->connections_) {
-			// `.port()` reads in as a zero-width connection: the same as leaving it out
-			if (value.empty())
+			if (GetSize(value) == 0)
 				continue;
+
 			Wire *port = module->wire(port_name);
 			if (!port || (!port->port_input && !port->port_output) || port->width != value.size()) {
 				log_error("Port %s connected on instance %s not found in module %s"
 						  " or width is not matching\n",
-						  port_name.unescape(), instantiation, module);
+						  PooledName(module, port_name).unescape(), instantiation, module);
 			}
 
 			if (port->port_input && port->port_output) {
@@ -170,9 +170,9 @@ struct ModuleIndex {
 			SigSpec new_tie;
 
 			for (auto port_bit : class_) {
-				if (instantiation->connections_.count(port_bit.wire->name)
-						&& !instantiation->connections_.at(port_bit.wire->name).empty()) {
-					SigBit bit = instantiation->connections_.at(port_bit.wire->name)[port_bit.offset];
+				auto it = instantiation->connections_.find(port_bit.wire->name);
+				if (it != instantiation->connections_.end() && GetSize(it->second) != 0) {
+					SigBit bit = it->second[port_bit.offset];
 					if (parent.used.check(bit)) {
 						if (!new_tie.empty()) {
 							severed_port_bits.append(port_bit);
@@ -294,13 +294,14 @@ struct UsageData {
 		dict<SigBit, SigBit> inputs;
 
 		for (auto &[port_name, value] : instance->connections_) {
-			if (value.empty())
+			if (GetSize(value) == 0)
 				continue;
+
 			Wire *port = module->wire(port_name);
 			if (!port || (!port->port_input && !port->port_output) || port->width != value.size()) {
 				log_error("Port %s connected on instance %s not found in module %s"
 						  " or width is not matching\n",
-						  port_name.unescape(), instance, module);
+						  PooledName(module, port_name).unescape(), instance, module);
 			}
 
 			if (port->port_input && port->port_output) {
@@ -363,7 +364,7 @@ struct UsageData {
 		}
 		std::string facts;
 		for (auto bit : disconnect_outputs)
-			facts += stringf("%s unused %s %d\n", module->name.c_str(), bit.wire->name.c_str(), bit.offset);
+			facts += stringf("%s unused %s %d\n", module->name, bit.wire->name, bit.offset);
 
 		// Connect constant inputs
 		SigPool applied_constants;
@@ -382,9 +383,10 @@ struct UsageData {
 			const_.replace(constant_inputs);
 			log("Substituting constant %s for input terminal '%s' in module '%s'\n",
 				log_signal(const_), log_signal(chunk), module);
+			did_something = true;
 		}
 		for (auto bit : applied_constants2)
-			facts += stringf("%s const %s %d %s\n", module->name.c_str(), bit.wire->name.c_str(),
+			facts += stringf("%s const %s %d %s\n", module->name, bit.wire->name,
 					bit.offset, Const(constant_inputs.at(bit).data).as_string().c_str());
 		// A substitution is a change even when nothing else folds because of it: in a
 		// module that only hands the input on to a child, it is the step that brings the
@@ -426,8 +428,8 @@ struct UsageData {
 		SigSpec applied_ties2 = applied_ties.export_all();
 		applied_ties2.sort_and_unify();
 		for (auto bit : applied_ties2)
-			facts += stringf("%s tie %s %d %s %d\n", module->name.c_str(), bit.wire->name.c_str(),
-					bit.offset, ties.at(bit).wire->name.c_str(), ties.at(bit).offset);
+			facts += stringf("%s tie %s %d %s %d\n", module->name, bit.wire->name,
+					bit.offset, ties.at(bit).wire->name, ties.at(bit).offset);
 		if (!facts.empty())
 			module->design->scratchpad["opt_hier.facts"] += facts;
 		return did_something;

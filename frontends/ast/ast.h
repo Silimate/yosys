@@ -29,13 +29,30 @@
 #include "kernel/rtlil.h"
 #include "kernel/fmt.h"
 #include "frontends/verilog/verilog_location.h"
+#include "frontends/common/common.h"
 #include <stdint.h>
+#include <mutex>
 #include <set>
 
 YOSYS_NAMESPACE_BEGIN
 
 namespace AST
 {
+	IdString intern_attr_name(std::string_view name);
+	std::string attr_name_str(IdString id);
+	void attr_name_roots(RTLIL::Design *design, const std::function<void(IdString)> &root);
+	struct AstNode;
+	void remap_attr_names(AstNode *node, TwinePool &dst, const TwinePool &src); // SILIMATE
+
+	struct DesignScope {
+		explicit DesignScope(RTLIL::Design *design);
+		~DesignScope();
+	private:
+		std::unique_lock<std::recursive_mutex> lock;
+		RTLIL::Design *prev;
+	};
+	int ast_autoidx();
+
 	// all node types, type2str() must be extended
 	// whenever a new node type is added here
 	enum AstNodeType
@@ -182,9 +199,10 @@ namespace AST
 		// the list of child nodes for this node
 		std::vector<std::unique_ptr<AstNode>> children;
 
-		// the list of attributes assigned to this node
-		std::map<RTLIL::IdString, std::unique_ptr<AstNode>> attributes;
-		bool get_bool_attribute(RTLIL::IdString id);
+		// The list of attributes assigned to this node. Keys are IdStrings
+		std::map<IdString, std::unique_ptr<AstNode>> attributes;
+		bool get_bool_attribute(IdString id);
+		bool get_bool_attribute(const std::string &id) { return get_bool_attribute(intern_attr_name(id)); }
 
 		// node content - most of it is unused in most node types
 		std::string str;
@@ -196,12 +214,6 @@ namespace AST
 		// set for IDs typed to an enumeration, not used
 		bool is_enum;
 
-		// Declared range for array dimension.
-		struct dimension_t {
-			int range_right;     // lsb in [msb:lsb]
-			int range_width;     // msb - lsb + 1
-			bool range_swapped;  // if the declared msb < lsb, msb and lsb above are swapped
-		};
 		// Packed and unpacked dimensions for arrays.
 		// Unpacked dimensions go first, to follow the order of indexing.
 		std::vector<dimension_t> dimensions;
@@ -286,6 +298,7 @@ namespace AST
 		bool replace_variables(std::map<std::string, varinfo_t> &variables, AstNode *fcall, bool must_succeed);
 		std::unique_ptr<AstNode> eval_const_function(AstNode *fcall, bool must_succeed);
 		bool is_simple_const_expr();
+		bool is_in_unconditional_init();
 
 		// helper for parsing format strings
 		Fmt processFormat(int stage, bool sformat_like, int default_base = 10, size_t first_arg_at = 0, bool may_fail = false);
@@ -337,6 +350,7 @@ namespace AST
 		int isConst() const; // return '1' for AST_CONSTANT and '2' for AST_REALVALUE
 		double asReal(bool is_signed);
 		RTLIL::Const realAsConst(int width);
+		RTLIL::Const valueAsConst(int width);
 
 		// helpers for enum
 		void allocateDefaultEnumValues();
@@ -356,6 +370,10 @@ namespace AST
 		{
 			node->set_in_param_flag(true);
 			attributes[key] = std::move(node);
+		}
+		void set_attribute(const std::string &key, std::unique_ptr<AstNode> node)
+		{
+			set_attribute(intern_attr_name(key), std::move(node));
 		}
 
 		// helper to set in_lvalue/in_param flags from the hierarchy context (the actual flag
@@ -385,19 +403,24 @@ namespace AST
 
 	// process an AST tree (ast must point to an AST_DESIGN node) and generate RTLIL code
 	void process(RTLIL::Design *design, AstNode *ast, bool nodisplay, bool dump_ast1, bool dump_ast2, bool no_dump_ptr, bool dump_vlog1, bool dump_vlog2, bool dump_rtlil, bool nolatches, bool nomeminit,
-			bool nomem2reg, bool mem2reg, bool noblackbox, bool lib, bool nowb, bool noopt, bool icells, bool pwires, bool nooverwrite, bool overwrite, bool defer, bool autowire);
+			bool nomem2reg, bool mem2reg, bool noblackbox, bool lib, bool nowb, bool noopt, bool icells, bool pwires, bool nooverwrite, bool overwrite, bool defer, bool autowire, bool sv, int unroll_limit);
 
 	// parametric modules are supported directly by the AST library
 	// therefore we need our own derivate of RTLIL::Module with overloaded virtual functions
 	struct AstModule : RTLIL::Module {
+		using RTLIL::Module::Module;
+
 		std::unique_ptr<AstNode> ast;
-		bool nolatches, nomeminit, nomem2reg, mem2reg, noblackbox, lib, nowb, noopt, icells, pwires, autowire;
+		bool nolatches, nomeminit, nomem2reg, mem2reg, noblackbox, lib, nowb, noopt, icells, pwires, autowire, sv;
 		RTLIL::IdString derive(RTLIL::Design *design, const dict<RTLIL::IdString, RTLIL::Const> &parameters, bool mayfail) override;
 		RTLIL::IdString derive(RTLIL::Design *design, const dict<RTLIL::IdString, RTLIL::Const> &parameters, const dict<RTLIL::IdString, RTLIL::Module*> &interfaces, const dict<RTLIL::IdString, RTLIL::IdString> &modports, bool mayfail) override;
 		std::string derive_common(RTLIL::Design *design, const dict<RTLIL::IdString, RTLIL::Const> &parameters, std::unique_ptr<AstNode>* new_ast_out, bool quiet = false);
 		void expand_interfaces(RTLIL::Design *design, const dict<RTLIL::IdString, RTLIL::Module *> &local_interfaces) override;
 		bool reprocess_if_necessary(RTLIL::Design *design) override;
 		RTLIL::Module *clone() const override;
+		RTLIL::Module *clone(RTLIL::Design *dst) const override;
+		RTLIL::Module *clone(RTLIL::Design *dst, IdString target_name) const override;
+		void copy_config_into(AstModule *new_mod) const;
 		void loadconfig() const;
 	};
 
@@ -405,12 +428,6 @@ namespace AST
 	// the AstNode constructor then uses current_filename and get_line_num()
 	// to initialize the filename and linenum properties of new nodes
 	// extern std::string current_filename;
-	// also set by the language frontend to control some AST processing
-	extern bool sv_mode_but_global_and_used_for_literally_one_condition;
-
-	// for stats
-	unsigned long long astnode_count();
-
 	// set set_line_num and get_line_num to internal dummy functions (done by simplify() and AstModule::derive
 	// to control the filename and linenum properties of new nodes not generated by a frontend parser)
 	void use_internal_line_num();
@@ -423,12 +440,18 @@ namespace AST
 	AstNode * find_modport(AstNode *intf, std::string name);
 	void explode_interface_port(AstNode *module_ast, RTLIL::Module * intfmodule, std::string intfname, AstNode *modport);
 
+	IdString intern_hier_name(RTLIL::Design *design, std::string_view escaped);
+
+	IdString intern_src_loc(RTLIL::Design *design, const AstSrcLocType &location);
+	IdString intern_src_name(RTLIL::Design *design, const AstSrcLocType &location,
+			std::string_view kind, int idx);
+
 	// Helper for setting the src attribute.
 	void set_src_attr(RTLIL::AttrObject *obj, const AstNode *ast);
 
 	// generate standard $paramod... derived module name; parameters should be
 	// in the order they are declared in the instantiated module
-	std::string derived_module_name(std::string stripped_name, const std::vector<std::pair<RTLIL::IdString, RTLIL::Const>> &parameters);
+	std::string derived_module_name(std::string stripped_name, const std::vector<std::pair<std::string, RTLIL::Const>> &parameters);
 
 	// used to provide simplify() access to the current design for looking up
 	// modules, ports, wires, etc.
@@ -439,7 +462,8 @@ namespace AST_INTERNAL
 {
 	// internal state variables
 	extern bool flag_nodisplay, flag_dump_ast1, flag_dump_ast2, flag_no_dump_ptr, flag_dump_rtlil, flag_nolatches, flag_nomeminit;
-	extern bool flag_nomem2reg, flag_mem2reg, flag_lib, flag_noopt, flag_icells, flag_pwires, flag_autowire;
+	extern bool flag_nomem2reg, flag_mem2reg, flag_lib, flag_noopt, flag_icells, flag_pwires, flag_autowire, flag_sv;
+	extern int  flag_unroll_limit;
 	extern AST::AstNode *current_ast, *current_ast_mod;
 	extern std::map<std::string, AST::AstNode*> current_scope;
 	extern const dict<RTLIL::SigBit, RTLIL::SigBit> *genRTLIL_subst_ptr;

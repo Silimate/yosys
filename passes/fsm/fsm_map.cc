@@ -42,7 +42,7 @@ static bool pattern_is_subset(const RTLIL::Const &super_pattern, const RTLIL::Co
 	return true;
 }
 
-static void implement_pattern_cache(RTLIL::Module *module, std::map<RTLIL::Const, std::set<int>> &pattern_cache, std::set<int> &fullstate_cache, int num_states, RTLIL::Wire *state_onehot, RTLIL::SigSpec &ctrl_in, RTLIL::SigSpec output)
+static void implement_pattern_cache(RTLIL::Module *module, RTLIL::Cell *fsm_cell, std::map<RTLIL::Const, std::set<int>> &pattern_cache, std::set<int> &fullstate_cache, int num_states, RTLIL::Wire *state_onehot, RTLIL::SigSpec &ctrl_in, RTLIL::SigSpec output) // SILIMATE: Improve the naming
 {
 	RTLIL::SigSpec cases_vector;
 
@@ -71,10 +71,10 @@ static void implement_pattern_cache(RTLIL::Module *module, std::map<RTLIL::Const
 
 		if (eq_sig_a.size() > 0)
 		{
-			RTLIL::Wire *eq_wire = module->addWire(NEW_ID);
+			RTLIL::Wire *eq_wire = module->addWire(module->uniquify(fsm_cell->name.str() + "_eq_y")); // SILIMATE: Improve the naming
 			and_sig.append(RTLIL::SigSpec(eq_wire));
 
-			RTLIL::Cell *eq_cell = module->addCell(NEW_ID, ID($eq));
+			RTLIL::Cell *eq_cell = module->addCell(module->uniquify(fsm_cell->name.str() + "_eq"), ID($eq)); // SILIMATE: Improve the naming
 			eq_cell->setPort(ID::A, eq_sig_a);
 			eq_cell->setPort(ID::B, eq_sig_b);
 			eq_cell->setPort(ID::Y, RTLIL::SigSpec(eq_wire));
@@ -99,10 +99,10 @@ static void implement_pattern_cache(RTLIL::Module *module, std::map<RTLIL::Const
 			}
 			else
 			{
-				RTLIL::Wire *or_wire = module->addWire(NEW_ID);
+				RTLIL::Wire *or_wire = module->addWire(module->uniquify(fsm_cell->name.str() + "_or_y")); // SILIMATE: Improve the naming
 				and_sig.append(RTLIL::SigSpec(or_wire));
 
-				RTLIL::Cell *or_cell = module->addCell(NEW_ID, ID($reduce_or));
+				RTLIL::Cell *or_cell = module->addCell(module->uniquify(fsm_cell->name.str() + "_or"), ID($reduce_or)); // SILIMATE: Improve the naming
 				or_cell->setPort(ID::A, or_sig);
 				or_cell->setPort(ID::Y, RTLIL::SigSpec(or_wire));
 				or_cell->parameters[ID::A_SIGNED] = RTLIL::Const(false);
@@ -115,10 +115,10 @@ static void implement_pattern_cache(RTLIL::Module *module, std::map<RTLIL::Const
 		{
 		case 2:
 			{
-				RTLIL::Wire *and_wire = module->addWire(NEW_ID);
+				RTLIL::Wire *and_wire = module->addWire(module->uniquify(fsm_cell->name.str() + "_and_y")); // SILIMATE: Improve the naming
 				cases_vector.append(RTLIL::SigSpec(and_wire));
 
-				RTLIL::Cell *and_cell = module->addCell(NEW_ID, ID($and));
+				RTLIL::Cell *and_cell = module->addCell(module->uniquify(fsm_cell->name.str() + "_and"), ID($and)); // SILIMATE: Improve the naming
 				and_cell->setPort(ID::A, and_sig.extract(0, 1));
 				and_cell->setPort(ID::B, and_sig.extract(1, 1));
 				and_cell->setPort(ID::Y, RTLIL::SigSpec(and_wire));
@@ -141,7 +141,7 @@ static void implement_pattern_cache(RTLIL::Module *module, std::map<RTLIL::Const
 	}
 
 	if (cases_vector.size() > 1) {
-		RTLIL::Cell *or_cell = module->addCell(NEW_ID, ID($reduce_or));
+		RTLIL::Cell *or_cell = module->addCell(module->uniquify(fsm_cell->name.str() + "_cases_or"), ID($reduce_or)); // SILIMATE: Improve the naming
 		or_cell->setPort(ID::A, cases_vector);
 		or_cell->setPort(ID::Y, output);
 		or_cell->parameters[ID::A_SIGNED] = RTLIL::Const(false);
@@ -167,9 +167,9 @@ static void map_fsm(RTLIL::Cell *fsm_cell, RTLIL::Module *module)
 	// create state register
 
 	RTLIL::Wire *state_wire = module->addWire(module->uniquify(fsm_cell->parameters[ID::NAME].decode_string()), fsm_data.state_bits);
-	RTLIL::Wire *next_state_wire = module->addWire(NEW_ID, fsm_data.state_bits);
+	RTLIL::Wire *next_state_wire = module->addWire(module->uniquify(fsm_cell->name.str() + "_next_state"), fsm_data.state_bits); // SILIMATE: Improve the naming
 
-	RTLIL::Cell *state_dff = module->addCell(NEW_ID, "");
+	RTLIL::Cell *state_dff = module->addCell(module->uniquify(fsm_cell->name.str() + "_dff"), ""); // SILIMATE: Improve the naming
 	if (fsm_cell->getPort(ID::ARST).is_fully_const()) {
 		state_dff->type = ID($dff);
 	} else {
@@ -191,7 +191,7 @@ static void map_fsm(RTLIL::Cell *fsm_cell, RTLIL::Module *module)
 
 	bool encoding_is_onehot = true;
 
-	RTLIL::Wire *state_onehot = module->addWire(NEW_ID, fsm_data.state_table.size());
+	RTLIL::Wire *state_onehot = module->addWire(module->uniquify(fsm_cell->name.str() + "_state_onehot"), fsm_data.state_table.size()); // SILIMATE: Improve the naming
 
 	for (size_t i = 0; i < fsm_data.state_table.size(); i++)
 	{
@@ -212,7 +212,7 @@ static void map_fsm(RTLIL::Cell *fsm_cell, RTLIL::Module *module)
 		{
 			encoding_is_onehot = false;
 
-			RTLIL::Cell *eq_cell = module->addCell(NEW_ID, ID($eq));
+			RTLIL::Cell *eq_cell = module->addCell(module->uniquify(fsm_cell->name.str() + "_state_eq"), ID($eq)); // SILIMATE: Improve the naming
 			eq_cell->setPort(ID::A, sig_a);
 			eq_cell->setPort(ID::B, sig_b);
 			eq_cell->setPort(ID::Y, RTLIL::SigSpec(state_onehot, i));
@@ -235,7 +235,7 @@ static void map_fsm(RTLIL::Cell *fsm_cell, RTLIL::Module *module)
 	}
 	else
 	{
-		RTLIL::Wire *next_state_onehot = module->addWire(NEW_ID, fsm_data.state_table.size());
+		RTLIL::Wire *next_state_onehot = module->addWire(module->uniquify(fsm_cell->name.str() + "_next_state_onehot"), fsm_data.state_table.size()); // SILIMATE: Improve the naming
 
 		for (size_t i = 0; i < fsm_data.state_table.size(); i++)
 		{
@@ -252,7 +252,7 @@ static void map_fsm(RTLIL::Cell *fsm_cell, RTLIL::Module *module)
 					fullstate_cache.erase(tr.state_in);
 			}
 
-			implement_pattern_cache(module, pattern_cache, fullstate_cache, fsm_data.state_table.size(), state_onehot, ctrl_in, RTLIL::SigSpec(next_state_onehot, i));
+			implement_pattern_cache(module, fsm_cell, pattern_cache, fullstate_cache, fsm_data.state_table.size(), state_onehot, ctrl_in, RTLIL::SigSpec(next_state_onehot, i)); // SILIMATE: Improve the naming
 		}
 
 		if (encoding_is_onehot)
@@ -285,7 +285,7 @@ static void map_fsm(RTLIL::Cell *fsm_cell, RTLIL::Module *module)
 				}
 			}
 
-			RTLIL::Cell *mux_cell = module->addCell(NEW_ID, ID($pmux));
+			RTLIL::Cell *mux_cell = module->addCell(module->uniquify(fsm_cell->name.str() + "_pmux"), ID($pmux)); // SILIMATE: Improve the naming
 			mux_cell->setPort(ID::A, sig_a);
 			mux_cell->setPort(ID::B, sig_b);
 			mux_cell->setPort(ID::S, sig_s);
@@ -312,7 +312,7 @@ static void map_fsm(RTLIL::Cell *fsm_cell, RTLIL::Module *module)
 				fullstate_cache.erase(tr.state_in);
 		}
 
-		implement_pattern_cache(module, pattern_cache, fullstate_cache, fsm_data.state_table.size(), state_onehot, ctrl_in, ctrl_out.extract(i, 1));
+		implement_pattern_cache(module, fsm_cell, pattern_cache, fullstate_cache, fsm_data.state_table.size(), state_onehot, ctrl_in, ctrl_out.extract(i, 1)); // SILIMATE: Improve the naming
 	}
 
 	// Remove FSM cell

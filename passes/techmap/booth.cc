@@ -69,6 +69,7 @@ struct BoothPassWorker {
 	RTLIL::Cell *cell = nullptr;
 	SigMap sigmap;
 	int booth_counter;
+	int cpa_id = 0;
 	bool lowpower = false;
 	bool mapped_cpa = false;
 
@@ -77,44 +78,44 @@ struct BoothPassWorker {
 	// Booth unsigned decoder lsb
 	SigBit Bur4d_lsb(std::string name, SigBit lsb_i, SigBit one_i, SigBit s_i)
 	{
-		SigBit and_op = module->AndGate(NEW_ID_SUFFIX(name), lsb_i, one_i);
-		return module->XorGate(NEW_ID_SUFFIX(name), and_op, s_i);
+		SigBit and_op = module->AndGate(NEW_ID2_SUFFIX(name), lsb_i, one_i); // SILIMATE: Improve the naming
+		return module->XorGate(NEW_ID2_SUFFIX(name), and_op, s_i); // SILIMATE: Improve the naming
 	}
 
 	// Booth unsigned radix4 decoder
 	SigBit Bur4d_n(std::string name, SigBit yn_i, SigBit ynm1_i, SigBit one_i, SigBit two_i, SigBit s_i)
 	{
 		// ppij = ((yn & one)   | (ynm1 & two)) ^ s;
-		SigBit an1 = module->AndGate(NEW_ID_SUFFIX(name), yn_i, one_i);
-		SigBit an2 = module->AndGate(NEW_ID_SUFFIX(name), ynm1_i, two_i);
-		SigBit or1 = module->OrGate(NEW_ID_SUFFIX(name), an1, an2);
-		return module->XorGate(NEW_ID_SUFFIX(name), s_i, or1);
+		SigBit an1 = module->AndGate(NEW_ID2_SUFFIX(name), yn_i, one_i); // SILIMATE: Improve the naming
+		SigBit an2 = module->AndGate(NEW_ID2_SUFFIX(name), ynm1_i, two_i); // SILIMATE: Improve the naming
+		SigBit or1 = module->OrGate(NEW_ID2_SUFFIX(name), an1, an2); // SILIMATE: Improve the naming
+		return module->XorGate(NEW_ID2_SUFFIX(name), s_i, or1); // SILIMATE: Improve the naming
 	}
 
 	// Booth unsigned radix4 decoder
 	SigBit Bur4d_msb(std::string name, SigBit msb_i, SigBit two_i, SigBit s_i)
 	{
 		// ppij = (msb & two)  ^ s;
-		SigBit an1 = module->AndGate(NEW_ID_SUFFIX(name), msb_i, two_i);
-		return module->XorGate(NEW_ID_SUFFIX(name), s_i, an1);
+		SigBit an1 = module->AndGate(NEW_ID2_SUFFIX(name), msb_i, two_i); // SILIMATE: Improve the naming
+		return module->XorGate(NEW_ID2_SUFFIX(name), s_i, an1); // SILIMATE: Improve the naming
 	}
 
 	// half adder, used in CPA
 	void BuildHa(std::string name, SigBit a_i, SigBit b_i, SigBit &s_o, SigBit &c_o)
 	{
-		s_o = module->XorGate(NEW_ID_SUFFIX(name), a_i, b_i);
-		c_o = module->AndGate(NEW_ID_SUFFIX(name), a_i, b_i);
+		s_o = module->XorGate(NEW_ID2_SUFFIX(name), a_i, b_i); // SILIMATE: Improve the naming
+		c_o = module->AndGate(NEW_ID2_SUFFIX(name), a_i, b_i); // SILIMATE: Improve the naming
 	}
 
 	// Booth unsigned radix 4 encoder
 	void BuildBur4e(std::string name, SigBit y0_i, SigBit y1_i, SigBit y2_i,
 			SigBit &one_o, SigBit &two_o, SigBit &s_o, SigBit &sb_o)
 	{
-		one_o = module->XorGate(NEW_ID_SUFFIX(name), y0_i, y1_i);
+		one_o = module->XorGate(NEW_ID2_SUFFIX(name), y0_i, y1_i); // SILIMATE: Improve the naming
 		s_o = y2_i;
-		sb_o = module->NotGate(NEW_ID_SUFFIX(name), y2_i);
-		SigBit y1_xnor_y2 = module->XnorGate(NEW_ID_SUFFIX(name), y1_i, y2_i);
-		two_o = module->NorGate(NEW_ID_SUFFIX(name), y1_xnor_y2, one_o);
+		sb_o = module->NotGate(NEW_ID2_SUFFIX(name), y2_i); // SILIMATE: Improve the naming
+		SigBit y1_xnor_y2 = module->XnorGate(NEW_ID2_SUFFIX(name), y1_i, y2_i); // SILIMATE: Improve the naming
+		two_o = module->NorGate(NEW_ID2_SUFFIX(name), y1_xnor_y2, one_o); // SILIMATE: Improve the naming
 	}
 
 	void BuildBr4e(std::string name, SigBit y2_m1_i,
@@ -122,9 +123,9 @@ struct BoothPassWorker {
 		       SigBit y2_p1_i,
 		       SigBit &negi_o, SigBit &twoi_n_o, SigBit &onei_n_o, SigBit &cori_o)
 	{
-		auto y2_p1_n = module->NotGate(NEW_ID_SUFFIX(name), y2_p1_i);
-		auto y2_n = module->NotGate(NEW_ID_SUFFIX(name), y2_i);
-		auto y2_m1_n = module->NotGate(NEW_ID_SUFFIX(name), y2_m1_i);
+		auto y2_p1_n = module->NotGate(NEW_ID2_SUFFIX(name), y2_p1_i); // SILIMATE: Improve the naming
+		auto y2_n = module->NotGate(NEW_ID2_SUFFIX(name), y2_i); // SILIMATE: Improve the naming
+		auto y2_m1_n = module->NotGate(NEW_ID2_SUFFIX(name), y2_m1_i); // SILIMATE: Improve the naming
 
 		negi_o = y2_p1_i;
 
@@ -132,15 +133,17 @@ struct BoothPassWorker {
 		//    (y2_p1_n & y2_i & y2_m1_i) |
 		//    (y2_p1 & y2_n & y2_m1_n)
 		// )
-		twoi_n_o = module->NorGate(NEW_ID_SUFFIX(name),
-			module->AndGate(NEW_ID_SUFFIX(name), y2_p1_n, module->AndGate(NEW_ID_SUFFIX(name), y2_i, y2_m1_i)),
-			module->AndGate(NEW_ID_SUFFIX(name), y2_p1_i, module->AndGate(NEW_ID_SUFFIX(name), y2_n, y2_m1_n))
-		);
+		SigBit y2_y2_m1 = module->AndGate(NEW_ID2_SUFFIX(name), y2_i, y2_m1_i); // SILIMATE: Improve the naming
+		SigBit twoi_pos = module->AndGate(NEW_ID2_SUFFIX(name), y2_p1_n, y2_y2_m1); // SILIMATE: Improve the naming
+		SigBit y2_n_y2_m1_n = module->AndGate(NEW_ID2_SUFFIX(name), y2_n, y2_m1_n); // SILIMATE: Improve the naming
+		SigBit twoi_neg = module->AndGate(NEW_ID2_SUFFIX(name), y2_p1_i, y2_n_y2_m1_n); // SILIMATE: Improve the naming
+		twoi_n_o = module->NorGate(NEW_ID2_SUFFIX(name), twoi_pos, twoi_neg); // SILIMATE: Improve the naming
 
 		// onei_n = ~(y2_m1_i ^ y2_i);
-		onei_n_o = module->XnorGate(NEW_ID_SUFFIX(name), y2_m1_i, y2_i);
+		onei_n_o = module->XnorGate(NEW_ID2_SUFFIX(name), y2_m1_i, y2_i); // SILIMATE: Improve the naming
 		// cori = (y2_m1_n | y2_n) & y2_p1_i;
-		cori_o = module->AndGate(NEW_ID_SUFFIX(name), module->OrGate(NEW_ID_SUFFIX(name), y2_m1_n, y2_n), y2_p1_i);
+		SigBit y2_m1_n_or_y2_n = module->OrGate(NEW_ID2_SUFFIX(name), y2_m1_n, y2_n); // SILIMATE: Improve the naming
+		cori_o = module->AndGate(NEW_ID2_SUFFIX(name), y2_m1_n_or_y2_n, y2_p1_i); // SILIMATE: Improve the naming
 	}
 
 	//
@@ -152,11 +155,10 @@ struct BoothPassWorker {
 		// nxj_in = xnor(xj,negi)
 		// nxj_o = xnj_in,
 		// ppij = ~( (nxj_m1_i | twoi_n_i) & (nxj_int | onei_n_i));
-		nxj_o = module->XnorGate(NEW_ID_SUFFIX(name), xj_i, negi_i);
-		ppij_o = module->NandGate(NEW_ID_SUFFIX(name),
-			module->OrGate(NEW_ID_SUFFIX(name), nxj_m1_i, twoi_n_i),
-			module->OrGate(NEW_ID_SUFFIX(name), nxj_o, onei_n_i)
-		);
+		nxj_o = module->XnorGate(NEW_ID2_SUFFIX(name), xj_i, negi_i); // SILIMATE: Improve the naming
+		SigBit or_two = module->OrGate(NEW_ID2_SUFFIX(name), nxj_m1_i, twoi_n_i); // SILIMATE: Improve the naming
+		SigBit or_one = module->OrGate(NEW_ID2_SUFFIX(name), nxj_o, onei_n_i); // SILIMATE: Improve the naming
+		ppij_o = module->NandGate(NEW_ID2_SUFFIX(name), or_two, or_one); // SILIMATE: Improve the naming
 	}
 
 	/*
@@ -179,17 +181,17 @@ struct BoothPassWorker {
 		  //correction propagation
 		  assign CORO = (~PP1 & ~PP0)? CORI : 1'b0;
 		*/
-		nxj_o = module->XnorGate(NEW_ID_SUFFIX(name), x1_i, negi_i);
-		pp0_o = module->AndGate(NEW_ID_SUFFIX(name), x0_i, y0_i);
-		SigBit pp1_1_int = module->AndGate(NEW_ID_SUFFIX(name), x1_i, y0_i);
-		SigBit pp1_2_int = module->AndGate(NEW_ID_SUFFIX(name), x0_i, y1_i);
-		pp1_o = module->XorGate(NEW_ID_SUFFIX(name), pp1_1_int, pp1_2_int);
+		nxj_o = module->XnorGate(NEW_ID2_SUFFIX(name), x1_i, negi_i); // SILIMATE: Improve the naming
+		pp0_o = module->AndGate(NEW_ID2_SUFFIX(name), x0_i, y0_i); // SILIMATE: Improve the naming
+		SigBit pp1_1_int = module->AndGate(NEW_ID2_SUFFIX(name), x1_i, y0_i); // SILIMATE: Improve the naming
+		SigBit pp1_2_int = module->AndGate(NEW_ID2_SUFFIX(name), x0_i, y1_i); // SILIMATE: Improve the naming
+		pp1_o = module->XorGate(NEW_ID2_SUFFIX(name), pp1_1_int, pp1_2_int); // SILIMATE: Improve the naming
 
-		SigBit pp1_nor_pp0 = module->NorGate(NEW_ID_SUFFIX(name), pp1_o, pp0_o);
-		cor_o = module->AndGate(NEW_ID_SUFFIX(name), pp1_nor_pp0, cori_i);
+		SigBit pp1_nor_pp0 = module->NorGate(NEW_ID2_SUFFIX(name), pp1_o, pp0_o); // SILIMATE: Improve the naming
+		cor_o = module->AndGate(NEW_ID2_SUFFIX(name), pp1_nor_pp0, cori_i); // SILIMATE: Improve the naming
 	}
 
-	void BuildBitwiseFa(Module *mod, std::string name, const SigSpec &sig_a, const SigSpec &sig_b,
+	void BuildBitwiseFa(Module *mod, IdString name, const SigSpec &sig_a, const SigSpec &sig_b,
 			    const SigSpec &sig_c, const SigSpec &sig_x, const SigSpec &sig_y,
 			    const std::string &src = "")
 	{
@@ -203,7 +205,7 @@ struct BoothPassWorker {
 		log_assert(sig_a.size() == sig_y.size());
 
 		for (int i = 0; i < sig_a.size(); i++)
-			mod->addFa(stringf("%s[%d]", name, i), sig_a[i], sig_b[i],
+			mod->addFa(mod->uniquify(stringf("%s[%d]", mod->twines().str(name), i)), sig_a[i], sig_b[i], // SILIMATE: Improve the naming
 				   sig_c[i], sig_x[i], sig_y[i], src);
 	}
 
@@ -459,7 +461,7 @@ struct BoothPassWorker {
 		for (auto pp_row : aligned_pp) {
 			printf("PP_%d \t", pp_ix);
 			for (unsigned i = 0; i < pp_row.size(); i++)
-				printf("[%d] %s ", i, pp_row[i] == nullptr ? " 0 " : pp_row[i]->name.c_str());
+				printf("[%d] %s ", i, pp_row[i] == nullptr ? " 0 " : pp_row[i]->name.str().c_str());
 			printf("\n");
 			pp_ix++;
 		}
@@ -483,11 +485,11 @@ struct BoothPassWorker {
 			for (auto pp_wire : get<0>(pp)) {
 				RTLIL::IdString wire_name = pp_wire->name;
 
-				printf(" [%d]:%s ", ix, wire_name.c_str());
+				printf(" [%d]:%s ", ix, module->twines().str(wire_name).c_str());
 				ix++;
 			}
 			printf("\n");
-			printf("\tSign bit to add in: %s\n", sign_bit->name.c_str());
+			printf("\tSign bit to add in: %s\n", sign_bit->name.str().c_str());
 
 			pp_ix++;
 		}
@@ -500,30 +502,30 @@ struct BoothPassWorker {
 			printf("CSA Tree column %d\n", i);
 			int ix = 0;
 			for (auto csa_elem : csa_tree) {
-				printf("\tCell %d  %s type %s\n", ix, csa_elem->name.c_str(), csa_elem->type.c_str());
+				printf("\tCell %d  %s type %s\n", ix, csa_elem->name.str().c_str(), csa_elem->type.str().c_str());
 				if (csa_elem->getPort(ID::A) == State::S0)
 					printf("\tA set to constant 0\n");
 				else if (csa_elem->getPort(ID::A) == State::S1)
 					printf("\tA set to constant 1\n");
 				else
-					printf("\tA driven by %s\n", csa_elem->getPort(ID::A).as_wire()->name.c_str());
+					printf("\tA driven by %s\n", csa_elem->getPort(ID::A).as_wire()->name.str().c_str());
 
 				if (csa_elem->getPort(ID::B) == State::S0)
 					printf("\tB set to constant 0\n");
 				else if (csa_elem->getPort(ID::B) == State::S1)
 					printf("\tB set to constant 1\n");
 				else
-					printf("\tB driven by %s\n", csa_elem->getPort(ID::B).as_wire()->name.c_str());
+					printf("\tB driven by %s\n", csa_elem->getPort(ID::B).as_wire()->name.str().c_str());
 
 				if (csa_elem->getPort(ID::C) == State::S0)
 					printf("\tC set to constant 0\n");
 				else if (csa_elem->getPort(ID::C) == State::S1)
 					printf("\tC set to constant 1\n");
 				else
-					printf("\tC driven by %s\n", csa_elem->getPort(ID::C).as_wire()->name.c_str());
+					printf("\tC driven by %s\n", csa_elem->getPort(ID::C).as_wire()->name.str().c_str());
 
-				printf("Carry out: %s\n", csa_elem->getPort(ID::X).as_wire()->name.c_str());
-				printf("Sum out: %s\n", csa_elem->getPort(ID::Y).as_wire()->name.c_str());
+				printf("Carry out: %s\n", csa_elem->getPort(ID::X).as_wire()->name.str().c_str());
+				printf("Sum out: %s\n", csa_elem->getPort(ID::Y).as_wire()->name.str().c_str());
 
 				ix++;
 			}
@@ -663,7 +665,6 @@ struct BoothPassWorker {
 	*/
 	void BuildCPA(RTLIL::Module *module, SigSpec s_vec, SigSpec c_vec, SigSpec result)
 	{
-		static int cpa_id;
 		cpa_id++;
 
 		log_assert(c_vec.size() == s_vec.size());
@@ -675,7 +676,7 @@ struct BoothPassWorker {
 
 			// Base Case: Bit 0 is sum 0
 			if (n == 0) {
-				module->addBufGate(NEW_ID_SUFFIX(stringf("base_buf_%d_%d", cpa_id, n)), s_vec[0], result[0]);
+				module->addBufGate(NEW_ID2_SUFFIX(stringf("base_buf_%d_%d", cpa_id, n)), s_vec[0], result[0]); // SILIMATE: Improve the naming
 
 #ifdef DEBUG_CPA
 				printf("CPA bit [%d] Cell %s IP 0 %s \n", n, buf->name.c_str(), s_vec[0]->name.c_str());
@@ -702,7 +703,7 @@ struct BoothPassWorker {
 			else if (n == s_vec.size() - 1) {
 				// Make the carry results.. Two extra bits after fa.
 				SigBit carry_out = module->addWire(NEW_ID2_SUFFIX("cpa_carry"), 1); // SILIMATE: Improve the naming
-				module->addFa(NEW_ID_SUFFIX(stringf("cpa_%d_fa_%d", cpa_id, n)),
+				module->addFa(NEW_ID2_SUFFIX(stringf("cpa_%d_fa_%d", cpa_id, n)), // SILIMATE: Improve the naming
 					/* A */ s_vec[n],
 					/* B */ c_vec[n - 1],
 					/* C */ carry,
@@ -729,8 +730,8 @@ struct BoothPassWorker {
 			}
 			// Step case
 			else {
-				SigBit carry_out = module->addWire(NEW_ID_SUFFIX(stringf("cpa_%d_carry_%d", cpa_id, n)), 1);
-				module->addFa(NEW_ID_SUFFIX(stringf("cpa_%d_fa_%d", cpa_id, n)),
+				SigBit carry_out = module->addWire(NEW_ID2_SUFFIX(stringf("cpa_%d_carry_%d", cpa_id, n)), 1); // SILIMATE: Improve the naming
+				module->addFa(NEW_ID2_SUFFIX(stringf("cpa_%d_fa_%d", cpa_id, n)), // SILIMATE: Improve the naming
 					/* A */ s_vec[n],
 					/* B */ c_vec[n - 1],
 					/* C */ carry,
@@ -768,10 +769,10 @@ struct BoothPassWorker {
 
 			if (first_csa_ips.size() > 0) {
 				// build the first csa
-				auto s_wire = module->addWire(NEW_ID_SUFFIX(stringf("csa_%d_%d_s", column_ix, csa_ix + 1)), 1);
-				auto c_wire = module->addWire(NEW_ID_SUFFIX(stringf("csa_%d_%d_c", column_ix, csa_ix + 1)), 1);
+				auto s_wire = module->addWire(NEW_ID2_SUFFIX(stringf("csa_%d_%d_s", column_ix, csa_ix + 1)), 1); // SILIMATE: Improve the naming
+				auto c_wire = module->addWire(NEW_ID2_SUFFIX(stringf("csa_%d_%d_c", column_ix, csa_ix + 1)), 1); // SILIMATE: Improve the naming
 
-				auto csa = module->addFa(NEW_ID_SUFFIX(stringf("csa_%d_%d", column_ix, csa_ix)),
+				auto csa = module->addFa(NEW_ID2_SUFFIX(stringf("csa_%d_%d", column_ix, csa_ix)), // SILIMATE: Improve the naming
 					/* A */ first_csa_ips[0],
 					/* B */ first_csa_ips.size() > 1 ? first_csa_ips[1] : State::S0,
 					/* C */ first_csa_ips.size() > 2 ? first_csa_ips[2] : State::S0,
@@ -800,10 +801,10 @@ struct BoothPassWorker {
 					}
 
 					if (csa_ips.size() > 0) {
-						auto c_wire = module->addWire(NEW_ID_SUFFIX(stringf("csa_%d_%d_c", column_ix, csa_ix + 1)), 1);
-						auto s_wire = module->addWire(NEW_ID_SUFFIX(stringf("csa_%d_%d_s", column_ix, csa_ix + 1)), 1);
+						auto c_wire = module->addWire(NEW_ID2_SUFFIX(stringf("csa_%d_%d_c", column_ix, csa_ix + 1)), 1); // SILIMATE: Improve the naming
+						auto s_wire = module->addWire(NEW_ID2_SUFFIX(stringf("csa_%d_%d_s", column_ix, csa_ix + 1)), 1); // SILIMATE: Improve the naming
 
-						auto csa = module->addFa(NEW_ID_SUFFIX(stringf("csa_%d_%d", column_ix, csa_ix)),
+						auto csa = module->addFa(NEW_ID2_SUFFIX(stringf("csa_%d_%d", column_ix, csa_ix)), // SILIMATE: Improve the naming
 							/* A */ s_result,
 							/* B */ csa_ips[0],
 							/* C */ csa_ips.size() > 1 ? csa_ips[1] : State::S0,
@@ -833,10 +834,10 @@ struct BoothPassWorker {
 		for (int y_ix = 0; y_ix < (!is_signed ? y_sz : y_sz - 1);) {
 			std::string enc_name = stringf("bur_enc_%d", encoder_ix);
 
-			two_int.append(module->addWire(NEW_ID_SUFFIX(stringf("two_int_%d", encoder_ix)), 1));
-			one_int.append(module->addWire(NEW_ID_SUFFIX(stringf("one_int_%d", encoder_ix)), 1));
-			s_int.append(module->addWire(NEW_ID_SUFFIX(stringf("s_int_%d", encoder_ix)), 1));
-			sb_int.append(module->addWire(NEW_ID_SUFFIX(stringf("sb_int_%d", encoder_ix)), 1));
+			two_int.append(module->addWire(NEW_ID2_SUFFIX(stringf("two_int_%d", encoder_ix)), 1)); // SILIMATE: Improve the naming
+			one_int.append(module->addWire(NEW_ID2_SUFFIX(stringf("one_int_%d", encoder_ix)), 1)); // SILIMATE: Improve the naming
+			s_int.append(module->addWire(NEW_ID2_SUFFIX(stringf("s_int_%d", encoder_ix)), 1)); // SILIMATE: Improve the naming
+			sb_int.append(module->addWire(NEW_ID2_SUFFIX(stringf("sb_int_%d", encoder_ix)), 1)); // SILIMATE: Improve the naming
 
 			if (y_ix == 0) {
 				BuildBur4e(enc_name, State::S0, Y[y_ix],
@@ -894,10 +895,10 @@ struct BoothPassWorker {
 
 					std::string enc_name = stringf("br_enc_pad_%d", encoder_ix);
 
-					two_int.append(module->addWire(NEW_ID_SUFFIX(stringf("two_int_%d", encoder_ix)), 1));
-					one_int.append(module->addWire(NEW_ID_SUFFIX(stringf("one_int_%d", encoder_ix)), 1));
-					s_int.append(module->addWire(NEW_ID_SUFFIX(stringf("s_int_%d", encoder_ix)), 1));
-					sb_int.append(module->addWire(NEW_ID_SUFFIX(stringf("sb_int_%d", encoder_ix)), 1));
+					two_int.append(module->addWire(NEW_ID2_SUFFIX(stringf("two_int_%d", encoder_ix)), 1)); // SILIMATE: Improve the naming
+					one_int.append(module->addWire(NEW_ID2_SUFFIX(stringf("one_int_%d", encoder_ix)), 1)); // SILIMATE: Improve the naming
+					s_int.append(module->addWire(NEW_ID2_SUFFIX(stringf("s_int_%d", encoder_ix)), 1)); // SILIMATE: Improve the naming
+					sb_int.append(module->addWire(NEW_ID2_SUFFIX(stringf("sb_int_%d", encoder_ix)), 1)); // SILIMATE: Improve the naming
 
 					SigBit one_o_int, two_o_int, s_o_int, sb_o_int;
 					BuildBur4e(enc_name, Y[y_ix], State::S0,
@@ -941,10 +942,10 @@ struct BoothPassWorker {
 
 		for (unsigned encoder_ix = 1; encoder_ix <= enc_count; encoder_ix++) {
 			std::string enc_name = stringf("enc_%d", encoder_ix);
-			negi_n_int[encoder_ix - 1] = module->addWire(NEW_ID_SUFFIX(stringf("negi_n_int_%d", encoder_ix)), 1);
-			twoi_n_int[encoder_ix - 1] = module->addWire(NEW_ID_SUFFIX(stringf("twoi_n_int_%d", encoder_ix)), 1);
-			onei_n_int[encoder_ix - 1] = module->addWire(NEW_ID_SUFFIX(stringf("onei_n_int_%d", encoder_ix)), 1);
-			cori_n_int[encoder_ix - 1] = module->addWire(NEW_ID_SUFFIX(stringf("cori_n_int_%d", encoder_ix)), 1);
+			negi_n_int[encoder_ix - 1] = module->addWire(NEW_ID2_SUFFIX(stringf("negi_n_int_%d", encoder_ix)), 1); // SILIMATE: Improve the naming
+			twoi_n_int[encoder_ix - 1] = module->addWire(NEW_ID2_SUFFIX(stringf("twoi_n_int_%d", encoder_ix)), 1); // SILIMATE: Improve the naming
+			onei_n_int[encoder_ix - 1] = module->addWire(NEW_ID2_SUFFIX(stringf("onei_n_int_%d", encoder_ix)), 1); // SILIMATE: Improve the naming
+			cori_n_int[encoder_ix - 1] = module->addWire(NEW_ID2_SUFFIX(stringf("cori_n_int_%d", encoder_ix)), 1); // SILIMATE: Improve the naming
 
 			if (encoder_ix == 1) {
 				BuildBr4e(enc_name, State::S0, Y[0], Y[1],
@@ -979,10 +980,10 @@ struct BoothPassWorker {
 		for (int encoder_ix = 1; encoder_ix <= (int)enc_count; encoder_ix++) {
 			for (int decoder_ix = 1; decoder_ix <= dec_count; decoder_ix++) {
 				PPij[((encoder_ix - 1) * dec_count) + decoder_ix - 1] =
-					module->addWire(NEW_ID_SUFFIX(stringf("ppij_%d_%d", encoder_ix, decoder_ix)), 1);
+					module->addWire(NEW_ID2_SUFFIX(stringf("ppij_%d_%d", encoder_ix, decoder_ix)), 1); // SILIMATE: Improve the naming
 
 				nxj[((encoder_ix - 1) * dec_count) + decoder_ix - 1] =
-					module->addWire(NEW_ID_SUFFIX(stringf("nxj_%s%d_%d", decoder_ix == 1 ? "pre_dec_" : "",
+					module->addWire(NEW_ID2_SUFFIX(stringf("nxj_%s%d_%d", decoder_ix == 1 ? "pre_dec_" : "", // SILIMATE: Improve the naming
 									      encoder_ix, decoder_ix)), 1);
 			}
 		}
@@ -997,7 +998,7 @@ struct BoothPassWorker {
 			if (encoder_ix == 1) {
 				// quadrant 1 optimization
 			} else {
-				module->addNotGate(NEW_ID_SUFFIX(stringf("pre_dec_%d", encoder_ix)),
+				module->addNotGate(NEW_ID2_SUFFIX(stringf("pre_dec_%d", encoder_ix)), // SILIMATE: Improve the naming
 					negi_n_int[encoder_ix - 1],
 					nxj[(encoder_ix - 1) * dec_count]
 				);
@@ -1049,16 +1050,16 @@ struct BoothPassWorker {
 		std::vector<SigSpec> fa_carry;
 
 		for (fa_row_ix = 0; fa_row_ix < fa_row_count; fa_row_ix++) {
-			fa_sum.push_back(module->addWire(NEW_ID_SUFFIX(stringf("fa_sum_%d", fa_row_ix)), fa_count));
-			fa_carry.push_back(module->addWire(NEW_ID_SUFFIX(stringf("fa_carry_%d", fa_row_ix)), fa_count));
+			fa_sum.push_back(module->addWire(NEW_ID2_SUFFIX(stringf("fa_sum_%d", fa_row_ix)), fa_count)); // SILIMATE: Improve the naming
+			fa_carry.push_back(module->addWire(NEW_ID2_SUFFIX(stringf("fa_carry_%d", fa_row_ix)), fa_count)); // SILIMATE: Improve the naming
 		}
 
 		// full adder creation
 		// base case: 1st row: Inputs from decoders
 		// 1st row exception: two localized inverters due to sign extension structure
-		SigBit d08_inv = module->NotGate(NEW_ID_SUFFIX("bfa_0_exc_inv1"), PPij[(0 * dec_count) + dec_count - 1]);
-		SigBit d18_inv = module->NotGate(NEW_ID_SUFFIX("bfa_0_exc_inv2"), PPij[(1 * dec_count) + dec_count - 1]);
-		BuildBitwiseFa(module, NEW_ID_SUFFIX("fa_row_0").str(),
+		SigBit d08_inv = module->NotGate(NEW_ID2_SUFFIX("bfa_0_exc_inv1"), PPij[(0 * dec_count) + dec_count - 1]); // SILIMATE: Improve the naming
+		SigBit d18_inv = module->NotGate(NEW_ID2_SUFFIX("bfa_0_exc_inv2"), PPij[(1 * dec_count) + dec_count - 1]); // SILIMATE: Improve the naming
+		BuildBitwiseFa(module, NEW_ID2_SUFFIX("fa_row_0"), // SILIMATE: Improve the naming
 			/* A */ {State::S0, d08_inv, PPij[(0 * dec_count) + x_sz], PPij.extract((0 * dec_count) + 2, x_sz - 1)},
 			/* B */ {State::S1, d18_inv, PPij.extract((1 * dec_count), x_sz)},
 			/* C */ fa_carry[0].extract(1, x_sz + 2),
@@ -1071,10 +1072,10 @@ struct BoothPassWorker {
 		// special because these are driven by a decoder and prior fa.
 		for (fa_row_ix = 1; fa_row_ix < fa_row_count; fa_row_ix++) {
 			// end two bits: sign extension
-			SigBit d_inv = module->NotGate(NEW_ID_SUFFIX(stringf("bfa_se_inv_%d_L", fa_row_ix)),
+			SigBit d_inv = module->NotGate(NEW_ID2_SUFFIX(stringf("bfa_se_inv_%d_L", fa_row_ix)), // SILIMATE: Improve the naming
 						       PPij[((fa_row_ix + 1) * dec_count) + dec_count - 1]);
 
-			BuildBitwiseFa(module, NEW_ID_SUFFIX(stringf("fa_row_%d", fa_row_ix)).str(),
+			BuildBitwiseFa(module, NEW_ID2_SUFFIX(stringf("fa_row_%d", fa_row_ix)), // SILIMATE: Improve the naming
 				/* A */	{State::S0, fa_carry[fa_row_ix - 1][fa_count - 1], fa_sum[fa_row_ix - 1].extract(2, x_sz + 2)},
 				/* B */ {State::S1, d_inv, PPij.extract((fa_row_ix + 1) * dec_count, x_sz), State::S0, State::S0},
 
@@ -1087,7 +1088,7 @@ struct BoothPassWorker {
 		// instantiate the cpa
 		SigSpec cpa_carry;
 		if (z_sz > fa_row_count * 2)
-			cpa_carry = module->addWire(NEW_ID_SUFFIX("cpa_carry"), z_sz - fa_row_count * 2);
+			cpa_carry = module->addWire(NEW_ID2_SUFFIX("cpa_carry"), z_sz - fa_row_count * 2); // SILIMATE: Improve the naming
 
 		// The end case where we pass the last two summands
 		// from prior row directly to product output

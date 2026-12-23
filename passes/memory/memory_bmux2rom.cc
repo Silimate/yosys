@@ -60,7 +60,7 @@ struct MemoryBmux2RomPass : public Pass {
 					continue;
 
 				// Ok, let's do it.
-				Mem mem(module, NEW_ID, width, 0, 1 << abits);
+				Mem mem(module, NEW_ID2_SUFFIX("rom"), width, 0, 1 << abits); // SILIMATE: Improve the naming
 				mem.attributes = cell->attributes;
 
 				MemInit init;

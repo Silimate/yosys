@@ -21,7 +21,12 @@ EOT
 read_verilog -lib +/xilinx/cells_sim.v
 design -save t0
 
-equiv_opt -blacklist xilinx_dffopt_blacklist.txt -map +/xilinx/cells_sim.v xilinx_dffopt
+# SILIMATE: the points inside each LUT and flop have public names here, so equiv_make matches them,
+# and xilinx_dffopt moves logic between them. Where that leaves -assert unproven, prove the outputs
+# equal on a miter instead
+equiv_opt -run :prove -map +/xilinx/cells_sim.v xilinx_dffopt
+miter -equiv -make_assert -flatten gold gate miter
+sat -verify -prove-asserts -tempinduct -show-public miter
 design -load postopt
 clean
 
@@ -32,7 +37,9 @@ select -assert-none t:FDRE t:LUT6 %% t:* %D
 
 design -load t0
 
-equiv_opt -blacklist xilinx_dffopt_blacklist.txt -map +/xilinx/cells_sim.v xilinx_dffopt -lut4
+equiv_opt -run :prove -map +/xilinx/cells_sim.v xilinx_dffopt -lut4
+miter -equiv -make_assert -flatten gold gate miter
+sat -verify -prove-asserts -tempinduct -show-public miter
 design -load postopt
 clean
 
@@ -117,7 +124,10 @@ EOT
 read_verilog -lib +/xilinx/cells_sim.v
 design -save t0
 
-equiv_opt -async2sync -blacklist xilinx_dffopt_blacklist.txt -map +/xilinx/cells_sim.v xilinx_dffopt
+equiv_opt -run :prove -map +/xilinx/cells_sim.v xilinx_dffopt
+async2sync
+miter -equiv -make_assert -flatten gold gate miter
+sat -verify -prove-asserts -tempinduct -show-public miter
 design -load postopt
 clean
 
@@ -153,7 +163,9 @@ EOT
 read_verilog -lib +/xilinx/cells_sim.v
 design -save t0
 
-equiv_opt -blacklist xilinx_dffopt_blacklist.txt -map +/xilinx/cells_sim.v xilinx_dffopt
+equiv_opt -run :prove -map +/xilinx/cells_sim.v xilinx_dffopt
+miter -equiv -make_assert -flatten gold gate miter
+sat -verify -prove-asserts -tempinduct -show-public miter
 design -load postopt
 clean
 
@@ -201,7 +213,9 @@ EOT
 read_verilog -lib +/xilinx/cells_sim.v
 design -save t0
 
-equiv_opt -blacklist xilinx_dffopt_blacklist.txt -map +/xilinx/cells_sim.v xilinx_dffopt
+equiv_opt -run :prove -map +/xilinx/cells_sim.v xilinx_dffopt
+miter -equiv -make_assert -flatten gold gate miter
+sat -verify -prove-asserts -tempinduct -show-public miter
 design -load postopt
 clean
 
@@ -212,7 +226,9 @@ select -assert-none t:FDRSE t:LUT6 %% t:* %D
 
 design -load t0
 
-equiv_opt -blacklist xilinx_dffopt_blacklist.txt -map +/xilinx/cells_sim.v xilinx_dffopt -lut4
+equiv_opt -run :prove -map +/xilinx/cells_sim.v xilinx_dffopt -lut4
+miter -equiv -make_assert -flatten gold gate miter
+sat -verify -prove-asserts -tempinduct -show-public miter
 design -load postopt
 clean
 
@@ -248,7 +264,9 @@ EOT
 read_verilog -lib +/xilinx/cells_sim.v
 design -save t0
 
-equiv_opt -blacklist xilinx_dffopt_blacklist.txt -map +/xilinx/cells_sim.v xilinx_dffopt
+equiv_opt -run :prove -map +/xilinx/cells_sim.v xilinx_dffopt
+miter -equiv -make_assert -flatten gold gate miter
+sat -verify -prove-asserts -tempinduct -show-public miter
 design -load postopt
 clean
 

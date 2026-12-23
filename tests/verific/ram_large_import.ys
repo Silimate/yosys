@@ -26,5 +26,5 @@ EOT
 verific -import ram_large
 
 # Byte-granular write ports narrow the word to 8 bits, so this imports as 2**30 words
-dump -o ram_large_import.out ram_large
+dump -readable -o ram_large_import.out ram_large
 !grep -qF 'memory width 8 size 1073741824 \mem' ram_large_import.out

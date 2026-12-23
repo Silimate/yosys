@@ -83,7 +83,7 @@ FstData::FstData(std::string filename) : ctx(nullptr), max_handle(0)
 		std::string filename_trim = file_base_name(filename);
 		if (ext == ".vcd") {
 			filename_trim.erase(filename_trim.size()-4);
-			idx->tmp_file = stringf("%s/converted_%s.fst", get_base_tmpdir(), filename_trim);
+			idx->tmp_file = make_temp_file(stringf("%s/converted_%s_XXXXXX.fst", get_base_tmpdir(), filename_trim));
 			std::string cmd = stringf("vcd2fst %s %s", filename, idx->tmp_file);
 			log("Exec: %s\n", cmd);
 			if (run_command(cmd) != 0)

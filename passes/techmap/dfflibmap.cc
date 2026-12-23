@@ -29,19 +29,19 @@ USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
 
 struct cell_mapping {
-	IdString cell_name;
+	std::string cell_name;
 	std::map<std::string, char> ports;
 };
-static std::map<RTLIL::IdString, cell_mapping> cell_mappings;
+typedef std::map<RTLIL::IdString, cell_mapping> cell_mappings_t;
 
-static void logmap(IdString dff)
+static void logmap(const cell_mappings_t &cell_mappings, IdString dff)
 {
 	if (cell_mappings.count(dff) == 0) {
-		log("    unmapped dff/dlatch cell: %s\n", dff);
+		log("    unmapped dff/dlatch cell: %s\n", ID::str(dff));
 	} else {
-		std::string message = stringf("    %s %s (", cell_mappings[dff].cell_name, dff.substr(1));
+		std::string message = stringf("    %s %s (", cell_mappings.at(dff).cell_name, ID::str(dff).substr(1));
 		bool first = true;
-		for (auto &port : cell_mappings[dff].ports) {
+		for (auto &port : cell_mappings.at(dff).ports) {
 			char arg[3] = { port.second, 0, 0 };
 			if ('a' <= arg[0] && arg[0] <= 'z')
 				arg[1] = arg[0] - ('a' - 'A'), arg[0] = '~';
@@ -54,60 +54,8 @@ static void logmap(IdString dff)
 	}
 }
 
-static void logmap_all()
+static bool parse_next_state(pool<std::string> &warned_cells, const LibertyAst *cell, const LibertyAst *attr, std::string &data_name, bool &data_not_inverted, std::string &enable_name, bool &enable_not_inverted)
 {
-	logmap(ID($_DFF_N_));
-	logmap(ID($_DFF_P_));
-
-	logmap(ID($_DFF_NN0_));
-	logmap(ID($_DFF_NN1_));
-	logmap(ID($_DFF_NP0_));
-	logmap(ID($_DFF_NP1_));
-	logmap(ID($_DFF_PN0_));
-	logmap(ID($_DFF_PN1_));
-	logmap(ID($_DFF_PP0_));
-	logmap(ID($_DFF_PP1_));
-
-	logmap(ID($_DFFE_NN_));
-	logmap(ID($_DFFE_NP_));
-	logmap(ID($_DFFE_PN_));
-	logmap(ID($_DFFE_PP_));
-
-	logmap(ID($_DFFSR_NNN_));
-	logmap(ID($_DFFSR_NNP_));
-	logmap(ID($_DFFSR_NPN_));
-	logmap(ID($_DFFSR_NPP_));
-	logmap(ID($_DFFSR_PNN_));
-	logmap(ID($_DFFSR_PNP_));
-	logmap(ID($_DFFSR_PPN_));
-	logmap(ID($_DFFSR_PPP_));
-
-	logmap(ID($_DLATCH_N_));
-	logmap(ID($_DLATCH_P_));
-
-	logmap(ID($_DLATCH_NN0_));
-	logmap(ID($_DLATCH_NN1_));
-	logmap(ID($_DLATCH_NP0_));
-	logmap(ID($_DLATCH_NP1_));
-	logmap(ID($_DLATCH_PN0_));
-	logmap(ID($_DLATCH_PN1_));
-	logmap(ID($_DLATCH_PP0_));
-	logmap(ID($_DLATCH_PP1_));
-
-	logmap(ID($_DLATCHSR_NNN_));
-	logmap(ID($_DLATCHSR_NNP_));
-	logmap(ID($_DLATCHSR_NPN_));
-	logmap(ID($_DLATCHSR_NPP_));
-	logmap(ID($_DLATCHSR_PNN_));
-	logmap(ID($_DLATCHSR_PNP_));
-	logmap(ID($_DLATCHSR_PPN_));
-	logmap(ID($_DLATCHSR_PPP_));
-}
-
-static bool parse_next_state(const LibertyAst *cell, const LibertyAst *attr, std::string &data_name, bool &data_not_inverted, std::string &enable_name, bool &enable_not_inverted)
-{
-	static pool<std::string> warned_cells{};
-
 	if (cell == nullptr || attr == nullptr || attr->value.empty())
 		return false;
 
@@ -264,8 +212,14 @@ struct FfSpec {
 	bool dff_has_enable = false, dff_enapol = false;
 };
 
+struct FfType {
+	IdString type;
+	FfSpec spec;
+};
+
 // how good a candidate cell is, in decreasing order of importance
 struct CellRank {
+	// SILIMATE: area last, so a smaller QN-only cell plus an inverter does not beat a cell with Q
 	bool inv = false; // the cell only drives the inverted output, so it needs an output inverter
 	int pins = 0;
 	double area = 0;
@@ -356,7 +310,20 @@ static void find_better_cell(BestCell &best, const LibertyAst *cell, const Liber
 	best.ports.swap(this_cell_ports);
 }
 
-static void find_cell(std::vector<const LibertyAst *> cells, IdString cell_type, FfSpec spec, std::vector<std::string> &dont_use_cells)
+struct CellFinder
+{
+	const std::vector<const LibertyAst *> &cells;
+	std::vector<std::string> &dont_use_cells;
+	cell_mappings_t &cell_mappings;
+	pool<std::string> warned_cells;
+
+	CellFinder(const std::vector<const LibertyAst *> &cells, std::vector<std::string> &dont_use_cells, cell_mappings_t &cell_mappings) :
+			cells(cells), dont_use_cells(dont_use_cells), cell_mappings(cell_mappings) { }
+
+	void find(IdString cell_type, FfSpec spec);
+};
+
+void CellFinder::find(IdString cell_type, FfSpec spec)
 {
 	BestCell best;
 
@@ -384,7 +351,7 @@ static void find_cell(std::vector<const LibertyAst *> cells, IdString cell_type,
 			if (!parse_pin(cell, storage->find("data_in"), cell_data_pin, cell_data_pol))
 				continue;
 		} else {
-			if (!parse_next_state(cell, storage->find("next_state"), cell_data_pin, cell_data_pol, cell_enable_pin, cell_enable_pol) || (spec.dff_has_enable && (cell_enable_pin.empty() || cell_enable_pol != spec.dff_enapol)))
+			if (!parse_next_state(warned_cells, cell, storage->find("next_state"), cell_data_pin, cell_data_pol, cell_enable_pin, cell_enable_pol) || (spec.dff_has_enable && (cell_enable_pin.empty() || cell_enable_pol != spec.dff_enapol)))
 				continue;
 		}
 
@@ -423,13 +390,18 @@ static void find_cell(std::vector<const LibertyAst *> cells, IdString cell_type,
 	}
 
 	if (best.cell != nullptr) {
-		log("  cell %s (%s) is a direct match for cell type %s.\n", best.cell->args[0], best.rank.description(), cell_type);
+		log("  cell %s (%s) is a direct match for cell type %s.\n", best.cell->args[0], best.rank.description(), ID::str(cell_type));
 		cell_mappings[cell_type].cell_name = RTLIL::escape_id(best.cell->args[0]);
 		cell_mappings[cell_type].ports = best.ports;
 	}
 }
 
-static void dfflibmap(RTLIL::Design *design, RTLIL::Module *module)
+static IdString port_name_ref(TwinePool &twines, char port)
+{
+	return twines.add(stringf("\\%c", port));
+}
+
+static void dfflibmap(cell_mappings_t &cell_mappings, RTLIL::Design *design, RTLIL::Module *module)
 {
 	log("Mapping DFF/DLATCH cells in module `%s':\n", module->name);
 
@@ -449,18 +421,20 @@ static void dfflibmap(RTLIL::Design *design, RTLIL::Module *module)
 			notmap[sigmap(cell->getPort(ID::A))].insert(cell);
 	}
 
+	auto &twines = module->twines();
+
 	std::map<std::string, int> stats;
 	for (auto cell : cell_list)
 	{
-		auto cell_type = cell->type;
-		auto cell_name = cell->name;
+		IdString cell_type = cell->type;
+		IdString cell_name = cell->name;
 		auto cell_connections = cell->connections();
 		dict<RTLIL::IdString, RTLIL::Const> attributes = std::move(cell->attributes);
 
 		module->remove(cell);
 
 		cell_mapping &cm = cell_mappings[cell_type];
-		RTLIL::Cell *new_cell = module->addCell(cell_name, cm.cell_name);
+		RTLIL::Cell *new_cell = module->addCell(cell_name, twines.add(cm.cell_name));
 
 		new_cell->attributes = std::move(attributes);
 
@@ -473,10 +447,10 @@ static void dfflibmap(RTLIL::Design *design, RTLIL::Module *module)
 		for (auto &port : cm.ports) {
 			RTLIL::SigSpec sig;
 			if ('A' <= port.second && port.second <= 'Z') {
-				sig = cell_connections[std::string("\\") + port.second];
+				sig = cell_connections[port_name_ref(twines, port.second)];
 			} else
 			if (port.second == 'q') {
-				RTLIL::SigSpec old_sig = cell_connections[std::string("\\") + char(port.second - ('a' - 'A'))];
+				RTLIL::SigSpec old_sig = cell_connections[port_name_ref(twines, char(port.second - ('a' - 'A')))];
 				sig = module->addWire(NEW_ID3_SUFFIX("qn"), GetSize(old_sig)); // SILIMATE: Improve the naming
 				if (has_q && has_qn) {
 					for (auto &it : notmap[sigmap(old_sig)]) {
@@ -488,7 +462,7 @@ static void dfflibmap(RTLIL::Design *design, RTLIL::Module *module)
 				}
 			} else
 			if ('a' <= port.second && port.second <= 'z') {
-				sig = cell_connections[std::string("\\") + char(port.second - ('a' - 'A'))];
+				sig = cell_connections[port_name_ref(twines, char(port.second - ('a' - 'A')))];
 				sig = module->NotGate(NEW_ID3_SUFFIX("inv"), sig); // SILIMATE: Improve the naming
 			} else
 			if (port.second == '0' || port.second == '1') {
@@ -501,7 +475,7 @@ static void dfflibmap(RTLIL::Design *design, RTLIL::Module *module)
 			new_cell->setPort("\\" + port.first, sig);
 		}
 
-		stats[stringf("%s cells to %s cells", cell_type, new_cell->type)]++;
+		stats[stringf("%s cells to %s cells", twines.str(cell_type), new_cell->type.str())]++;
 	}
 
 	for (auto &stat: stats)
@@ -601,60 +575,69 @@ struct DfflibmapPass : public Pass {
 			delete f;
 		}
 
-		find_cell(merged.cells, ID($_DFF_N_), {}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFF_P_), {.ctrlpol=true}, dont_use_cells);
+		cell_mappings_t cell_mappings;
+		CellFinder finder(merged.cells, dont_use_cells, cell_mappings);
 
-		find_cell(merged.cells, ID($_DFF_NN0_), {.has_reset=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFF_NN1_), {.has_reset=true, .rstval=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFF_NP0_), {.has_reset=true, .rstpol=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFF_NP1_), {.has_reset=true, .rstpol=true, .rstval=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFF_PN0_), {.ctrlpol=true, .has_reset=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFF_PN1_), {.ctrlpol=true, .has_reset=true, .rstval=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFF_PP0_), {.ctrlpol=true, .has_reset=true, .rstpol=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFF_PP1_), {.ctrlpol=true, .has_reset=true, .rstpol=true, .rstval=true}, dont_use_cells);
+		const std::vector<FfType> ff_types = {
+			{ID($_DFF_N_), {}},
+			{ID($_DFF_P_), {.ctrlpol=true}},
 
-		find_cell(merged.cells, ID($_DFFE_NN_), {.dff_has_enable=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFFE_NP_), {.dff_has_enable=true, .dff_enapol=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFFE_PN_), {.ctrlpol=true, .dff_has_enable=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFFE_PP_), {.ctrlpol=true, .dff_has_enable=true, .dff_enapol=true}, dont_use_cells);
+			{ID($_DFF_NN0_), {.has_reset=true}},
+			{ID($_DFF_NN1_), {.has_reset=true, .rstval=true}},
+			{ID($_DFF_NP0_), {.has_reset=true, .rstpol=true}},
+			{ID($_DFF_NP1_), {.has_reset=true, .rstpol=true, .rstval=true}},
+			{ID($_DFF_PN0_), {.ctrlpol=true, .has_reset=true}},
+			{ID($_DFF_PN1_), {.ctrlpol=true, .has_reset=true, .rstval=true}},
+			{ID($_DFF_PP0_), {.ctrlpol=true, .has_reset=true, .rstpol=true}},
+			{ID($_DFF_PP1_), {.ctrlpol=true, .has_reset=true, .rstpol=true, .rstval=true}},
 
-		find_cell(merged.cells, ID($_DFFSR_NNN_), {.has_sr=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFFSR_NNP_), {.has_sr=true, .clrpol=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFFSR_NPN_), {.has_sr=true, .setpol=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFFSR_NPP_), {.has_sr=true, .setpol=true, .clrpol=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFFSR_PNN_), {.ctrlpol=true, .has_sr=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFFSR_PNP_), {.ctrlpol=true, .has_sr=true, .clrpol=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFFSR_PPN_), {.ctrlpol=true, .has_sr=true, .setpol=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DFFSR_PPP_), {.ctrlpol=true, .has_sr=true, .setpol=true, .clrpol=true}, dont_use_cells);
+			{ID($_DFFE_NN_), {.dff_has_enable=true}},
+			{ID($_DFFE_NP_), {.dff_has_enable=true, .dff_enapol=true}},
+			{ID($_DFFE_PN_), {.ctrlpol=true, .dff_has_enable=true}},
+			{ID($_DFFE_PP_), {.ctrlpol=true, .dff_has_enable=true, .dff_enapol=true}},
 
-		find_cell(merged.cells, ID($_DLATCH_N_), {.is_latch=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DLATCH_P_), {.is_latch=true, .ctrlpol=true}, dont_use_cells);
+			{ID($_DFFSR_NNN_), {.has_sr=true}},
+			{ID($_DFFSR_NNP_), {.has_sr=true, .clrpol=true}},
+			{ID($_DFFSR_NPN_), {.has_sr=true, .setpol=true}},
+			{ID($_DFFSR_NPP_), {.has_sr=true, .setpol=true, .clrpol=true}},
+			{ID($_DFFSR_PNN_), {.ctrlpol=true, .has_sr=true}},
+			{ID($_DFFSR_PNP_), {.ctrlpol=true, .has_sr=true, .clrpol=true}},
+			{ID($_DFFSR_PPN_), {.ctrlpol=true, .has_sr=true, .setpol=true}},
+			{ID($_DFFSR_PPP_), {.ctrlpol=true, .has_sr=true, .setpol=true, .clrpol=true}},
 
-		find_cell(merged.cells, ID($_DLATCH_NN0_), {.is_latch=true, .has_reset=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DLATCH_NN1_), {.is_latch=true, .has_reset=true, .rstval=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DLATCH_NP0_), {.is_latch=true, .has_reset=true, .rstpol=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DLATCH_NP1_), {.is_latch=true, .has_reset=true, .rstpol=true, .rstval=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DLATCH_PN0_), {.is_latch=true, .ctrlpol=true, .has_reset=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DLATCH_PN1_), {.is_latch=true, .ctrlpol=true, .has_reset=true, .rstval=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DLATCH_PP0_), {.is_latch=true, .ctrlpol=true, .has_reset=true, .rstpol=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DLATCH_PP1_), {.is_latch=true, .ctrlpol=true, .has_reset=true, .rstpol=true, .rstval=true}, dont_use_cells);
+			{ID($_DLATCH_N_), {.is_latch=true}},
+			{ID($_DLATCH_P_), {.is_latch=true, .ctrlpol=true}},
 
-		find_cell(merged.cells, ID($_DLATCHSR_NNN_), {.is_latch=true, .has_sr=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DLATCHSR_NNP_), {.is_latch=true, .has_sr=true, .clrpol=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DLATCHSR_NPN_), {.is_latch=true, .has_sr=true, .setpol=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DLATCHSR_NPP_), {.is_latch=true, .has_sr=true, .setpol=true, .clrpol=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DLATCHSR_PNN_), {.is_latch=true, .ctrlpol=true, .has_sr=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DLATCHSR_PNP_), {.is_latch=true, .ctrlpol=true, .has_sr=true, .clrpol=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DLATCHSR_PPN_), {.is_latch=true, .ctrlpol=true, .has_sr=true, .setpol=true}, dont_use_cells);
-		find_cell(merged.cells, ID($_DLATCHSR_PPP_), {.is_latch=true, .ctrlpol=true, .has_sr=true, .setpol=true, .clrpol=true}, dont_use_cells);
+			{ID($_DLATCH_NN0_), {.is_latch=true, .has_reset=true}},
+			{ID($_DLATCH_NN1_), {.is_latch=true, .has_reset=true, .rstval=true}},
+			{ID($_DLATCH_NP0_), {.is_latch=true, .has_reset=true, .rstpol=true}},
+			{ID($_DLATCH_NP1_), {.is_latch=true, .has_reset=true, .rstpol=true, .rstval=true}},
+			{ID($_DLATCH_PN0_), {.is_latch=true, .ctrlpol=true, .has_reset=true}},
+			{ID($_DLATCH_PN1_), {.is_latch=true, .ctrlpol=true, .has_reset=true, .rstval=true}},
+			{ID($_DLATCH_PP0_), {.is_latch=true, .ctrlpol=true, .has_reset=true, .rstpol=true}},
+			{ID($_DLATCH_PP1_), {.is_latch=true, .ctrlpol=true, .has_reset=true, .rstpol=true, .rstval=true}},
+
+			{ID($_DLATCHSR_NNN_), {.is_latch=true, .has_sr=true}},
+			{ID($_DLATCHSR_NNP_), {.is_latch=true, .has_sr=true, .clrpol=true}},
+			{ID($_DLATCHSR_NPN_), {.is_latch=true, .has_sr=true, .setpol=true}},
+			{ID($_DLATCHSR_NPP_), {.is_latch=true, .has_sr=true, .setpol=true, .clrpol=true}},
+			{ID($_DLATCHSR_PNN_), {.is_latch=true, .ctrlpol=true, .has_sr=true}},
+			{ID($_DLATCHSR_PNP_), {.is_latch=true, .ctrlpol=true, .has_sr=true, .clrpol=true}},
+			{ID($_DLATCHSR_PPN_), {.is_latch=true, .ctrlpol=true, .has_sr=true, .setpol=true}},
+			{ID($_DLATCHSR_PPP_), {.is_latch=true, .ctrlpol=true, .has_sr=true, .setpol=true, .clrpol=true}},
+		};
+
+		for (auto &ff : ff_types)
+			finder.find(ff.type, ff.spec);
 
 		log("  final dff/dlatch cell mappings:\n");
-		logmap_all();
+		for (auto &ff : ff_types)
+			logmap(cell_mappings, ff.type);
 
 		if (!map_only_mode) {
 			std::string dfflegalize_cmd = "dfflegalize";
 			for (auto it : cell_mappings)
-				dfflegalize_cmd += stringf(" -cell %s 01", it.first);
+				dfflegalize_cmd += stringf(" -cell %s 01", ID::str(it.first));
 			dfflegalize_cmd += " t:$_DFF* t:$_SDFF* t:$_DLATCH*";
 			if (info_mode) {
 				log("dfflegalize command line: %s\n", dfflegalize_cmd);
@@ -666,11 +649,10 @@ struct DfflibmapPass : public Pass {
 		if (!prepare_mode && !info_mode) {
 			for (auto module : design->selected_modules())
 				if (!module->get_blackbox_attribute())
-					dfflibmap(design, module);
+					dfflibmap(cell_mappings, design, module);
 		}
 
 		log_pop();
-		cell_mappings.clear();
 	}
 } DfflibmapPass;
 

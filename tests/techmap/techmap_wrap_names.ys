@@ -1,0 +1,31 @@
+# A techmap_wrap wrapper is built in the map design, for a cell type that has a
+# name of its own in the user's design. The padding puts that name past the end of
+# the map design's.
+read_verilog -noblackbox <<EOT
+(* techmap_celltype = "MYCELL" *)
+(* techmap_wrap = "techmap -map %inner" *)
+module wrapper;
+endmodule
+EOT
+design -stash wrap
+
+read_verilog <<EOT
+module MYCELL(input A, output Y);
+  assign Y = ~A;
+endmodule
+EOT
+design -stash inner
+
+read_verilog <<EOT
+module padding;
+  genvar i;
+  for (i = 0; i < 400; i = i + 1) begin : p wire q; end
+endmodule
+(* blackbox *) module MYCELL(input A, output Y); endmodule
+module top(input i, output o);
+  MYCELL u(.A(i), .Y(o));
+endmodule
+EOT
+techmap -map %wrap top
+select -assert-none top/t:MYCELL
+select -assert-count 1 top/t:$not

@@ -1,0 +1,27 @@
+# Output times are 64 bits wide, so a long run doesn't wrap at 2^31 or 2^32
+read_verilog <<EOT
+module top(input clk, input d, output reg q);
+	always @(posedge clk) q <= d;
+endmodule
+EOT
+proc
+
+sim -clock clk -n 3 -width 2000000000 -vcd long_times_clock.out top
+!grep -qxF '#1000000000' long_times_clock.out
+!grep -qxF '#5000000000' long_times_clock.out
+!grep -qxF '#6000000002' long_times_clock.out
+
+sim -r long_times.yw -width 2000000000 -vcd long_times_yw.out top
+!grep -qxF '#4000000000' long_times_yw.out
+!grep -qxF '#5000000000' long_times_yw.out
+!grep -qxF '#6000000000' long_times_yw.out
+
+sim -r long_times.wit -clock clk -width 2000000000 -vcd long_times_wit.out top
+!grep -qxF '#4000000000' long_times_wit.out
+!grep -qxF '#5000000000' long_times_wit.out
+!grep -qxF '#6000000000' long_times_wit.out
+
+sim -r long_times.aiw -map long_times.aim -clock clk -width 2000000000 -vcd long_times_aiw.out top
+!grep -qxF '#4000000000' long_times_aiw.out
+!grep -qxF '#5000000000' long_times_aiw.out
+!grep -qxF '#6000000000' long_times_aiw.out

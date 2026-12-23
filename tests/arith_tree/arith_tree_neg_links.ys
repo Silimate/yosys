@@ -1,0 +1,161 @@
+# Signed digits of a constant product written as negated terms, as a hand-written
+# multiplierless filter tap does: each -(x <<< k) is a $neg feeding the sum
+read_verilog <<EOT
+module csd_neg(input signed [17:0] x, input signed [39:0] c, output signed [39:0] y);
+	wire signed [39:0] e = x;
+	assign y = (e <<< 9) + (-(e <<< 0)) + (-(e <<< 5)) + (-(e <<< 7)) + c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+opt_expr
+wreduce
+opt_clean
+select -assert-count 3 t:$neg
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links -neg-links
+design -load postopt
+select -assert-none t:$neg t:$sub %u
+select -assert-min 1 t:$fa
+select -assert-count 1 t:$add
+design -reset
+
+# Same shape without the flag: every negation ends a chain
+read_verilog <<EOT
+module csd_neg_off(input signed [17:0] x, input signed [39:0] c, output signed [39:0] y);
+	wire signed [39:0] e = x;
+	assign y = (e <<< 9) + (-(e <<< 0)) + (-(e <<< 5)) + (-(e <<< 7)) + c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+opt_expr
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links
+design -load postopt
+select -assert-count 3 t:$neg
+design -reset
+
+# Unsigned negation wraps modulo the sum's width like a subtraction does
+read_verilog <<EOT
+module neg_unsigned(input [7:0] a, b, c, output [9:0] y);
+	assign y = a + (-b) + c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -neg-links
+design -load postopt
+select -assert-none t:$neg t:$sub %u
+select -assert-min 1 t:$fa
+design -reset
+
+# A negated sum: the negation is the chain's root
+read_verilog <<EOT
+module neg_root(input signed [7:0] a, b, c, output signed [11:0] y);
+	assign y = -(a + b + c);
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links -neg-links
+design -load postopt
+select -assert-none t:$neg t:$sub %u
+select -assert-min 1 t:$fa
+design -reset
+
+# A negation under a subtraction negates twice
+read_verilog <<EOT
+module neg_subtracted(input signed [7:0] a, b, c, output signed [11:0] y);
+	assign y = c - (-a) + b;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links -neg-links
+design -load postopt
+select -assert-none t:$neg t:$sub %u
+select -assert-min 1 t:$fa
+design -reset
+
+# A negation that joins no tree stays a $neg, with its widths and signedness
+read_verilog <<EOT
+module neg_alone(input signed [7:0] a, input [7:0] b, output [8:0] y, output [7:0] z);
+	assign y = -a;
+	assign z = (-b) & a;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -neg-links
+design -load postopt
+select -assert-count 2 t:$neg
+select -assert-count 1 t:$neg r:A_SIGNED=1 %i r:A_WIDTH=9 %i r:Y_WIDTH=9 %i
+select -assert-count 1 t:$neg r:A_SIGNED=0 %i r:A_WIDTH=8 %i r:Y_WIDTH=8 %i
+select -assert-none t:$sub t:$add t:$fa %u %u
+design -reset
+
+# Two terms make no tree: the negation stays beside the adder
+read_verilog <<EOT
+module neg_refused(input [7:0] a, b, output [8:0] y);
+	assign y = a + (-b);
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -neg-links
+design -load postopt
+select -assert-count 1 t:$neg
+select -assert-count 1 t:$add
+select -assert-none t:$sub t:$fa %u
+design -reset
+
+# A negation whose own tree is refused (it narrows below -min-width once negated)
+# leaves the sum under it to reduce on its own
+read_verilog <<EOT
+module neg_root_refused(input [7:0] a, b, c, output [19:0] y);
+	wire [19:0] s = a + b + c;
+	assign y = -s;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -signed-links -min-width 16 -neg-links
+design -load postopt
+select -assert-count 1 t:$neg
+select -assert-min 1 t:$fa
+design -reset
+
+# A negation whose low bits bypass the sum it feeds rejoins it under -bit-offsets, and
+# -signed-links follows the rejoin up the chain
+read_verilog <<EOT
+module neg_rejoin(input [15:0] a, input [11:0] b, c, output [15:0] y);
+	wire [15:0] n = -a;
+	assign y = {n[15:4] + b + c, n[3:0]};
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -bit-offsets -signed-links -neg-links
+design -load postopt
+select -assert-none t:$neg t:$sub %u
+select -assert-min 1 t:$fa
+design -reset
+
+# Rejoined but with too few terms for a tree, the negation stays a $neg
+read_verilog <<EOT
+module neg_rejoin_refused(input [15:0] a, input [11:0] b, output [15:0] y);
+	wire [15:0] n = -a;
+	assign y = {n[15:4] + b, n[3:0]};
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -bit-offsets -neg-links
+design -load postopt
+select -assert-count 1 t:$neg
+select -assert-none t:$sub t:$fa %u

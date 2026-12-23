@@ -1,0 +1,17 @@
+# The cells of a -lib file are looked up by the names of the design that uses them.
+read_verilog <<EOT
+module padding; wire q1, q2, q3, q4, q5; endmodule
+module top(input i, output o);
+  wire w;
+  LCELL u(.A(i), .Y(w));
+  LCELL v(.A(w), .Y(o));
+endmodule
+EOT
+
+! mkdir -p temp
+write_intersynth -lib lib_cell_ports.v temp/lib_cell_ports.is
+exec -expect-stdout LCELL.b1.[*]Y -- cat temp/lib_cell_ports.is
+
+# Y is drawn on the output side of the box
+show -format dot -prefix temp/lib_cell_ports -lib lib_cell_ports.v top
+exec -expect-stdout LCELL[|][{]<p[0-9]+>.Y[}] -- cat temp/lib_cell_ports.dot

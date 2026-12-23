@@ -8,7 +8,9 @@
  */
 
 #include "kernel/compressor_tree.h"
+#include "kernel/ff.h"
 #include "kernel/macc.h"
+#include "kernel/modtools.h"
 #include "kernel/newcelltypes.h"
 #include "kernel/sigtools.h"
 #include "kernel/yosys.h"
@@ -32,14 +34,62 @@ struct ArithTreeOptions {
 	bool bit_offsets = false;
 	// Chain a difference whose consumer sign-extends it by copying its MSB
 	bool sext_links = false;
+	// Chain signed sums whose result is exact read as signed
+	bool signed_links = false;
 	// Schedule at a library full adder's depths (see CompressorTree::fa_depths)
 	bool cell_fa = false;
 	// Expand a product a chain is the only reader of into the chain's own tree
 	bool fma_chains = false;
+	// Chain each $neg as the difference 0 - A
+	bool neg_links = false;
+	// Sum signed operands' sign extensions as one constant row
+	bool sext_const = false;
+	// Take a product by a constant as one row per signed digit of the constant
+	bool const_digits = false;
 };
 
+// -neg-links: a negation is a difference from zero, which the chain rules already cover
+static pool<IdString> neg_to_sub(Module *module)
+{
+	pool<IdString> rewritten;
+	for (auto cell : module->cells()) {
+		if (cell->type != ID($neg))
+			continue;
+		cell->type = ID($sub);
+		cell->setPort(ID::B, cell->getPort(ID::A));
+		cell->setPort(ID::A, State::S0);
+		cell->setParam(ID::B_SIGNED, cell->getParam(ID::A_SIGNED));
+		cell->fixup_parameters();
+		rewritten.insert(cell->name);
+	}
+	return rewritten;
+}
+
+// A rewritten negation that joined no tree goes back to the $neg it was
+static void sub_to_neg(Module *module, const pool<IdString> &rewritten)
+{
+	int chained = 0;
+	for (auto name : rewritten) {
+		Cell *cell = module->cell(name);
+		if (cell == nullptr) {
+			chained++;
+			continue;
+		}
+		if (cell->type != ID($sub) || !cell->getPort(ID::A).is_fully_zero())
+			continue;
+		cell->type = ID($neg);
+		cell->setPort(ID::A, cell->getPort(ID::B));
+		cell->unsetPort(ID::B);
+		cell->unsetParam(ID::B_SIGNED);
+		cell->unsetParam(ID::B_WIDTH);
+		cell->fixup_parameters();
+	}
+	if (chained)
+		log("Chained %d negation(s) into trees in %s.\n", chained, module);
+}
+
 // Widen each adder back over the low bits opt_expr stripped from it, so the adder feeding it has one reader
-static void rejoin_stripped_lsbs(Module *module)
+static void rejoin_stripped_lsbs(Module *module, bool signed_links)
 {
 	SigMap sigmap(module);
 	dict<SigBit, std::pair<Cell *, int>> sum_bit;
@@ -53,9 +103,76 @@ static void rejoin_stripped_lsbs(Module *module)
 		if (cell->type.in(ID($add), ID($sub)))
 			index(cell);
 
-	for (auto parent : module->cells()) {
-		if (!parent->type.in(ID($add), ID($sub)) || parent->getParam(ID::A_SIGNED).as_bool())
-			continue;
+	// Every cell's drivers and readers, kept current across rejoins
+	dict<SigBit, Cell *> driver;
+	dict<SigBit, pool<Cell *>> readers;
+	auto index_ports = [&](Cell *cell) {
+		for (auto &[name, sig] : cell->connections())
+			for (auto bit : sigmap(sig)) {
+				if (cell->output(name))
+					driver[bit] = cell;
+				if (cell->input(name) && bit.wire)
+					readers[bit].insert(cell);
+			}
+	};
+	for (auto cell : module->cells())
+		index_ports(cell);
+	// The inputs that reach a cell's output before the next clock edge: all of them, but
+	// only the asynchronous controls of a clocked flop. Flops keep their own, so cache it.
+	dict<Cell *, SigSpec> ff_fanin;
+	auto fanin = [&](Cell *cell) {
+		bool is_ff = StaticCellTypes::categories.is_ff(cell->type);
+		if (is_ff && ff_fanin.count(cell))
+			return ff_fanin.at(cell);
+		SigSpec sig;
+		if (is_ff) {
+			FfData ff(nullptr, cell);
+			if (ff.has_clk || ff.has_gclk) {
+				if (ff.has_arst)
+					sig.append(ff.sig_arst);
+				if (ff.has_aload)
+					sig.append({ff.sig_aload, ff.sig_ad});
+				if (ff.has_sr)
+					sig.append({ff.sig_set, ff.sig_clr});
+				return ff_fanin[cell] = sigmap(sig);
+			}
+		}
+		for (auto &[name, conn] : cell->connections())
+			if (cell->input(name))
+				sig.append(conn);
+		sig = sigmap(sig);
+		if (is_ff)
+			ff_fanin[cell] = sig;
+		return sig;
+	};
+	// Whether `parent`'s output depends on one of `bits` within a cycle. A search that runs
+	// past its own budget, or the module's, answers yes, which only forgoes a rejoin.
+	int module_budget = 1000000;
+	auto in_fanin = [&](Cell *parent, const pool<SigBit> &bits) {
+		pool<Cell *> seen = {parent};
+		std::vector<Cell *> todo = {parent};
+		while (!todo.empty()) {
+			Cell *cell = todo.back();
+			todo.pop_back();
+			for (auto bit : fanin(cell)) {
+				if (bits.count(bit))
+					return true;
+				auto it = driver.find(bit);
+				if (it == driver.end() || !seen.insert(it->second).second)
+					continue;
+				if (GetSize(seen) > 5000 || --module_budget < 0)
+					return true;
+				todo.push_back(it->second);
+			}
+		}
+		return false;
+	};
+
+	// Widen `parent` over the low bits opt_expr stripped below one of its ports, if any
+	auto try_rejoin = [&](Cell *parent) {
+		// Zeros below a signed port scale it like an unsigned one, but only -signed-links can chain the result
+		if (!parent->type.in(ID($add), ID($sub)) || (!signed_links && parent->getParam(ID::A_SIGNED).as_bool()))
+			return false;
 		for (auto port : {ID::A, ID::B}) {
 			// A subtrahend's low bits would come out negated, so only widen over a minuend
 			if (port == ID::B && parent->type == ID($sub))
@@ -69,14 +186,18 @@ static void rejoin_stripped_lsbs(Module *module)
 			if (k == 0 || rejoined.count(child) || GetSize(x) < GetSize(y) - k ||
 			    x.extract(0, GetSize(y) - k) != sigmap(y.extract_end(k)))
 				continue;
-			// A parent that also reads those low bits would end up reading its own sum
-			pool<SigBit> reads = sigmap(SigSpec({parent->getPort(ID::A), parent->getPort(ID::B)})).to_sigbit_pool();
-			if (!sigmap(y.extract(0, k)).extract(reads).empty())
+			// A parent that also reads those low bits would end up reading its own sum,
+			// and so would any other reader of them that feeds the parent
+			pool<SigBit> low = sigmap(y.extract(0, k)).to_sigbit_pool();
+			bool read = false;
+			for (auto bit : low)
+				read |= readers.count(bit) > 0;
+			if (read && in_fanin(parent, low))
 				continue;
 
 			// Adding zeros below the other operand passes the child's low bits through the parent's sum
 			IdString other = port == ID::A ? ID::B : ID::A;
-			Wire *wire = module->addWire(NEW_ID, k);
+			Wire *wire = module->addWire(module->uniquify(child->name.str() + "_low"), k); // SILIMATE: Improve the naming
 			child->setPort(ID::Y, {y.extract_end(k), wire});
 			parent->setPort(port, {parent->getPort(port), wire});
 			parent->setPort(other, {parent->getPort(other), SigSpec(State::S0, k)});
@@ -85,8 +206,32 @@ static void rejoin_stripped_lsbs(Module *module)
 			rejoined.insert(child);
 			index(child);
 			index(parent);
-			break;
+			index_ports(child);
+			index_ports(parent);
+			return true;
 		}
+		return false;
+	};
+
+	// A rejoined parent now carries its child's low bits below its own, which its
+	// readers may in turn rejoin. -signed-links follows that up the chain, so a
+	// truncated sum's dropped bits move to the chain's root instead of stopping at
+	// whichever adder the cell order reached first and ending the chain there.
+	std::vector<Cell *> work;
+	auto follow = [&](Cell *parent) {
+		if (signed_links)
+			for (auto bit : sigmap(parent->getPort(ID::Y)))
+				for (auto r : readers[bit])
+					work.push_back(r);
+	};
+	for (auto parent : module->cells())
+		if (try_rejoin(parent))
+			follow(parent);
+	while (!work.empty()) {
+		Cell *parent = work.back();
+		work.pop_back();
+		if (try_rejoin(parent))
+			follow(parent);
 	}
 }
 
@@ -94,12 +239,21 @@ struct ArithTreeWorker {
 	const ArithTreeOptions &opt;
 	Module *module;
 	SigMap sigmap;
+	// -neg-links: the $neg cells rewritten as 0 - A for this pass
+	const pool<IdString> &negs;
 
 	dict<SigBit, pool<Cell *>> bit_consumers;
 	dict<SigBit, int> fanout;
 	dict<SigBit, Cell *> bit_driver;
 	dict<SigBit, int> arrival_cache;
 	dict<Cell *, uint64_t> bound_cache;
+	// -signed-links: exact result range of each add or sub, see cell_range()
+	using i128 = __int128;
+	struct Range {
+		i128 lo = 0, hi = 0;
+		bool known = false;
+	};
+	dict<Cell *, Range> range_cache;
 	pool<Cell *> arrival_visiting;
 
 	pool<Cell *> addsub;
@@ -110,6 +264,8 @@ struct ArithTreeWorker {
 	// SILIMATE: final adders built under -final prefix-cmos, and those kept as an AND/OR
 	// prefix network because a late product reaches them past the tree
 	int prefix_cmos = 0, prefix_kept = 0;
+	// -signed-links: signed trees built narrower than their root's result
+	int narrowed = 0;
 
 	struct Operand {
 		SigSpec sig;
@@ -124,7 +280,8 @@ struct ArithTreeWorker {
 		int offset = 0;
 	};
 
-	ArithTreeWorker(const ArithTreeOptions &opt, Module *module) : opt(opt), module(module), sigmap(module)
+	ArithTreeWorker(const ArithTreeOptions &opt, Module *module, const pool<IdString> &negs) :
+		opt(opt), module(module), sigmap(module), negs(negs)
 	{
 		// Build traversal data
 		for (auto cell : module->cells()) {
@@ -448,27 +605,187 @@ struct ArithTreeWorker {
 		return b != UINT64_MAX && (w >= 64 || (b >> w) == 0);
 	}
 
-	// An unsigned difference with a bit to spare for the borrow is exact read as
-	// signed, since a - b lies strictly between -2**wb and 2**wa. wreduce narrows
-	// an unsigned $sub to exactly this width and copies the MSB into the bits above.
-	bool link_exact_signed(Cell *link)
+	// Whether a link's low `width` result bits, read as signed, are its exact sum. An
+	// unsigned difference with a bit to spare for the borrow is, since a - b lies
+	// strictly between -2**wb and 2**wa; wreduce narrows an unsigned $sub to exactly
+	// this width and copies the MSB into the bits above. -signed-links extends this
+	// to any sum or difference whose operand ranges fit, which is how wreduce leaves
+	// a signed a + b: one bit wider than its wider operand.
+	bool link_exact_signed(Cell *link, int width)
 	{
-		if (!(link->type == ID($sub) || (is_alu(link) && is_sub(link))))
-			return false;
-		if (link->getParam(ID::A_SIGNED).as_bool() || link->getParam(ID::B_SIGNED).as_bool())
-			return false;
+		bool sub = link->type == ID($sub) || (is_alu(link) && is_sub(link));
+		bool add = link->type == ID($add) || (is_alu(link) && is_add(link));
+		bool sa = link->getParam(ID::A_SIGNED).as_bool(), sb = link->getParam(ID::B_SIGNED).as_bool();
 		int wa = GetSize(link->getPort(ID::A)), wb = GetSize(link->getPort(ID::B));
-		return GetSize(link->getPort(ID::Y)) > std::max(wa, wb);
+		if (!opt.signed_links)
+			return sub && !sa && !sb && width > std::max(wa, wb);
+		return (add || sub) && fits(cell_range(link), width, true);
+	}
+
+	// Values a `w`-bit read takes, unknown past 120 bits
+	static Range width_range(int w, bool is_signed)
+	{
+		if (w > 120)
+			return {};
+		if (w == 0)
+			return {0, 0, true};
+		if (is_signed)
+			return {-(i128(1) << (w - 1)), (i128(1) << (w - 1)) - 1, true};
+		return {0, (i128(1) << w) - 1, true};
+	}
+
+	// Whether every value in `r` survives a `w`-bit read
+	static bool fits(const Range &r, int w, bool is_signed)
+	{
+		if (!r.known || w < 1)
+			return false;
+		if (w > 124)
+			return true;
+		if (is_signed)
+			return r.lo >= -(i128(1) << (w - 1)) && r.hi < (i128(1) << (w - 1));
+		return r.lo >= 0 && r.hi < (i128(1) << w);
+	}
+
+	bool is_range_cell(Cell *cell)
+	{
+		return cell->type.in(ID($add), ID($sub)) || (is_alu(cell) && (is_add(cell) || is_sub(cell)));
+	}
+
+	// The add or sub whose low result bits a port reads, after dropping the constant
+	// zeros below the port (which only scale it, `shift` receiving how far) and above
+	// an unsigned read or the MSB copies above a signed one (which only extend it).
+	// `core` receives the bits left and `is_signed` how they read.
+	Cell *range_driver(const SigSpec &port, bool &is_signed, SigSpec &core, int &shift)
+	{
+		core = sigmap(port);
+		shift = 0;
+		while (GetSize(core) > 1 && core[0] == State::S0) {
+			core.remove(0, 1);
+			shift++;
+		}
+		while (is_signed && GetSize(core) > 1 && core[GetSize(core) - 1] == core[GetSize(core) - 2])
+			core.remove(GetSize(core) - 1);
+		if (is_signed && GetSize(core) > 0 && core[GetSize(core) - 1] == State::S0)
+			is_signed = false;
+		while (!is_signed && GetSize(core) > 0 && core[GetSize(core) - 1] == State::S0)
+			core.remove(GetSize(core) - 1);
+		auto d = GetSize(core) ? bit_driver.find(core[0]) : bit_driver.end();
+		if (d == bit_driver.end() || !is_range_cell(d->second))
+			return nullptr;
+		SigSpec y = sigmap(d->second->getPort(ID::Y));
+		return GetSize(y) >= GetSize(core) && y.extract(0, GetSize(core)) == core ? d->second : nullptr;
+	}
+
+	// Values a read of `sig` takes: its driver's exact range when the bits it reads
+	// hold that range, otherwise every value its width allows
+	Range sig_range(const SigSpec &sig, bool is_signed)
+	{
+		SigSpec core;
+		int shift;
+		Cell *d = range_driver(sig, is_signed, core, shift);
+		Range r = width_range(GetSize(core), is_signed);
+		auto it = d ? range_cache.find(d) : range_cache.end();
+		if (it != range_cache.end() && fits(it->second, GetSize(core), is_signed))
+			r = it->second;
+		if (!r.known || GetSize(core) + shift > 120)
+			return {};
+		return {r.lo * (i128(1) << shift), r.hi * (i128(1) << shift), true};
+	}
+
+	Range port_range(Cell *cell, IdString port)
+	{
+		return sig_range(cell->getPort(port), cell->getParam(port == ID::A ? ID::A_SIGNED : ID::B_SIGNED).as_bool());
+	}
+
+	// Bits the larger magnitude in `r` needs
+	static int magnitude_bits(const Range &r)
+	{
+		i128 m = std::max(r.lo < 0 ? -r.lo : r.lo, r.hi < 0 ? -r.hi : r.hi);
+		int bits = 0;
+		for (; m; m >>= 1)
+			bits++;
+		return bits;
+	}
+
+	// sig_range, once the add or sub driving `sig` is ranged
+	Range driven_range(const SigSpec &sig, bool is_signed)
+	{
+		bool read_signed = is_signed;
+		SigSpec core;
+		int shift;
+		if (Cell *d = range_driver(sig, read_signed, core, shift))
+			cell_range(d);
+		return sig_range(sig, is_signed);
+	}
+
+	// Exact range of the sum a tree's operands make, before its result truncates it
+	Range operands_range(const std::vector<Operand> &operands)
+	{
+		Range sum{0, 0, true};
+		for (auto &op : operands) {
+			Range r = driven_range(op.sig, op.is_signed);
+			if (r.known && GetSize(op.factor_b)) {
+				Range b = driven_range(op.factor_b, op.factor_b_signed);
+				if (!b.known || magnitude_bits(r) + magnitude_bits(b) > 120)
+					return {};
+				i128 c[] = {r.lo * b.lo, r.lo * b.hi, r.hi * b.lo, r.hi * b.hi};
+				r = {*std::min_element(c, c + 4), *std::max_element(c, c + 4), true};
+			}
+			if (!r.known || magnitude_bits(r) + op.offset > 120)
+				return {};
+			if (op.negate)
+				r = {-r.hi, -r.lo, true};
+			sum = {sum.lo + r.lo * (i128(1) << op.offset), sum.hi + r.hi * (i128(1) << op.offset), true};
+			if (magnitude_bits(sum) > 124)
+				return {};
+		}
+		return sum;
+	}
+
+	// Exact range of an add or sub's result before its Y truncates it. A sum declared
+	// just wide enough for its operands' real ranges, as a hand-written constant
+	// product is, then still reads as exact. Its drivers are ranged first off an
+	// explicit stack, as cell_bound() does for unsigned bounds.
+	Range cell_range(Cell *top)
+	{
+		std::vector<Cell *> todo = {top};
+		pool<Cell *> open;
+		while (!todo.empty()) {
+			Cell *cell = todo.back();
+			if (range_cache.count(cell)) {
+				todo.pop_back();
+				continue;
+			}
+			if (open.insert(cell).second) {
+				for (auto port : {ID::A, ID::B}) {
+					bool is_signed = cell->getParam(port == ID::A ? ID::A_SIGNED : ID::B_SIGNED).as_bool();
+					SigSpec core;
+					int shift;
+					if (Cell *d = range_driver(cell->getPort(port), is_signed, core, shift); d && !range_cache.count(d) && !open.count(d))
+						todo.push_back(d);
+				}
+				continue;
+			}
+			todo.pop_back();
+			Range a = port_range(cell, ID::A), b = port_range(cell, ID::B), r;
+			bool sub = cell->type == ID($sub) || (is_alu(cell) && is_sub(cell));
+			if (a.known && b.known)
+				r = sub ? Range{a.lo - b.hi, a.hi - b.lo, true} : Range{a.lo + b.lo, a.hi + b.hi, true};
+			range_cache[cell] = r;
+		}
+		return range_cache.at(top);
 	}
 
 	// Whether `parent` reads `sig` only at `offset` in `port` and as copies of its MSB
-	// above it, through the parent's result width
+	// above it, through the parent's result width, or through the port's own top when
+	// the port is signed and so extends that MSB on its own (-signed-links)
 	bool sign_extends(Cell *parent, IdString port, int offset, const SigSpec &sig)
 	{
 		SigSpec p = sigmap(parent->getPort(port));
 		SigSpec other = sigmap(parent->getPort(port == ID::A ? ID::B : ID::A));
 		int top = offset + GetSize(sig);
-		if (GetSize(p) < GetSize(parent->getPort(ID::Y)) || !p.extract(0, offset).extract(sig).empty() ||
+		bool port_signed = opt.signed_links && parent->getParam(port == ID::A ? ID::A_SIGNED : ID::B_SIGNED).as_bool();
+		if ((!port_signed && GetSize(p) < GetSize(parent->getPort(ID::Y))) || !p.extract(0, offset).extract(sig).empty() ||
 		    !other.extract(sig).empty())
 			return false;
 		return p.extract_end(top) == SigSpec(sig[GetSize(sig) - 1], GetSize(p) - top);
@@ -552,10 +869,14 @@ struct ArithTreeWorker {
 			if (offset < 0)
 				return nullptr;
 			// A signed port extends from its own MSB, not from any run inside it, so
-			// only a link covering the whole port can be split off one.
+			// only a link covering the whole port can be split off one. -signed-links
+			// also takes a link topping the port, or with only copies of its MSB above:
+			// the port then reads it as signed, scaled by the bits below it.
 			IdString port_signed = (port == ID::A) ? ID::A_SIGNED : ID::B_SIGNED;
-			if (GetSize(sigmap(consumer->getPort(port))) != GetSize(sig) &&
-			    consumer->getParam(port_signed).as_bool())
+			SigSpec x = sigmap(consumer->getPort(port));
+			int top = offset + GetSize(sig);
+			if (GetSize(x) != GetSize(sig) && consumer->getParam(port_signed).as_bool() &&
+			    (!opt.signed_links || x.extract_end(top) != SigSpec(sig[GetSize(sig) - 1], GetSize(x) - top)))
 				return nullptr;
 		} else if (!covers_port_low(consumer, sig, port)) {
 			return nullptr;
@@ -570,7 +891,7 @@ struct ArithTreeWorker {
 		bool sext = false;
 		if (!rest.extract(sig).empty()) {
 			if (!opt.sext_links || !opt.bit_offsets || !sign_extends(consumer, port, offset, sig) ||
-			    !link_exact_signed(cell))
+			    !link_exact_signed(cell, GetSize(sig)))
 				return nullptr;
 			sext = true;
 			sext_linked.insert(cell);
@@ -581,10 +902,16 @@ struct ArithTreeWorker {
 		// only when parent <= offset + link. Flatten it anyway when the link cannot
 		// reach that carry, but only if the consumer zero-extends it: a sign-extended
 		// narrow link means something different from the full-width sum that replaces it.
+		// -signed-links: a signed port the link tops sign-extends it instead, which the
+		// sum replacing it matches when the link's bits hold that sum exactly as signed.
 		if (!sext && offset + GetSize(sig) < GetSize(consumer->getPort(ID::Y))) {
 			bool consumer_extends_unsigned = !consumer->getParam(ID::A_SIGNED).as_bool() &&
 			                                 !consumer->getParam(ID::B_SIGNED).as_bool();
-			if (!consumer_extends_unsigned || link_may_overflow(cell))
+			bool reads_signed = consumer->getParam(port == ID::A ? ID::A_SIGNED : ID::B_SIGNED).as_bool();
+			if (opt.signed_links && reads_signed) {
+				if (offset + GetSize(sig) != GetSize(consumer->getPort(port)) || !link_exact_signed(cell, GetSize(sig)))
+					return nullptr;
+			} else if (!consumer_extends_unsigned || link_may_overflow(cell))
 				return nullptr;
 		}
 		return consumer;
@@ -727,6 +1054,74 @@ struct ArithTreeWorker {
 		return pieces[0].column + w >= width || (b != UINT64_MAX && (w >= 64 || (b >> w) == 0));
 	}
 
+	// The $mul by a constant driving `bit`
+	Cell *const_mul(SigBit bit)
+	{
+		auto d = bit.wire ? bit_driver.find(bit) : bit_driver.end();
+		if (d == bit_driver.end() || d->second->type != ID($mul))
+			return nullptr;
+		Cell *mul = d->second;
+		return mul->getPort(ID::A).is_fully_const() || mul->getPort(ID::B).is_fully_const() ? mul : nullptr;
+	}
+
+	// -const-digits: x * c read only within the chain becomes one copy of x per nonzero
+	// digit of c's non-adjacent form, at that digit's column and negated for a -1. The read
+	// is the product's low bits, then copies of the top one; unless they reach the top of the
+	// `width`-bit sum, x's range must prove they hold x * c exactly.
+	bool take_digits(const SigSpec &sig, bool is_signed, bool neg, int offset, int width,
+			 std::vector<Operand> &operands, std::vector<int> &neg_offsets, pool<Cell *> &chain_fused)
+	{
+		Cell *mul = sig.empty() ? nullptr : const_mul(sig[0]);
+		if (!mul)
+			return false;
+		bool mul_signed = mul->getParam(ID::A_SIGNED).as_bool() && mul->getParam(ID::B_SIGNED).as_bool();
+		SigSpec x = sigmap(mul->getPort(ID::A)), c = sigmap(mul->getPort(ID::B)), y = sigmap(mul->getPort(ID::Y));
+		if (x.is_fully_const())
+			std::swap(x, c);
+		if (!c.is_fully_def() || x.is_fully_const() || GetSize(c) > 62)
+			return false;
+		int n = 0;
+		while (n < GetSize(sig) && n < GetSize(y) && sig[n] == y[n])
+			n++;
+		if (n == 0)
+			return false;
+		for (int i = n; i < GetSize(sig); i++)
+			if (sig[i] != y[n - 1])
+				return false;
+		for (int i = 0; i < GetSize(y); i++)
+			if (fanout.count(y[i]) && fanout.at(y[i]) != (i < n ? 1 : 0))
+				return false;
+
+		int64_t v = 0;
+		for (int i = GetSize(c) - 1; i >= 0; i--)
+			v = 2 * v + (c[i] == State::S1);
+		if (mul_signed && c[GetSize(c) - 1] == State::S1)
+			v -= int64_t(1) << GetSize(c);
+		if (v == 0)
+			return false;
+		if (offset + n < width) {
+			bool sext = is_signed || GetSize(sig) > n;
+			Range r = driven_range(x, mul_signed);
+			if ((sext && !is_signed && offset + GetSize(sig) < width) || !r.known || magnitude_bits(r) + GetSize(c) > 120)
+				return false;
+			if (!fits({std::min(r.lo * v, r.hi * v), std::max(r.lo * v, r.hi * v), true}, n, sext))
+				return false;
+		}
+		for (int k = 0; v != 0; k++, v >>= 1) {
+			if (!(v & 1))
+				continue;
+			bool minus = (v & 3) == 3;
+			v += minus ? 1 : -1;
+			if (offset + k >= width)
+				continue;
+			operands.push_back({x, mul_signed, neg != minus, SigSpec(), false, offset + k});
+			if (neg != minus)
+				neg_offsets.push_back(offset + k);
+		}
+		chain_fused.insert(mul);
+		return true;
+	}
+
 	std::vector<Operand> extract_chain_operands(const pool<Cell *> &chain, Cell *root, const dict<Cell *, Cell *> &parent_of,
 						    const dict<Cell *, int> &link_off, std::vector<int> &neg_offsets,
 						    pool<Cell *> &chain_fused)
@@ -750,6 +1145,55 @@ struct ArithTreeWorker {
 
 		// Extract leaf operands
 		std::vector<Operand> operands;
+		// -const-digits: runs holding constant products' bits, cut at each product's
+		// edges, and the pieces of each product the cuts give
+		std::vector<std::pair<Operand, std::vector<std::pair<Operand, Cell *>>>> cut_runs;
+		dict<Cell *, std::vector<Operand>> const_pieces;
+		// Each product's output and its bits' positions, mapped once: a run can read a wide
+		// product in as many pieces as it has bits
+		dict<Cell *, std::pair<SigSpec, dict<SigBit, int>>> products;
+		auto product = [&](Cell *mul) -> const std::pair<SigSpec, dict<SigBit, int>> & {
+			auto it = products.find(mul);
+			if (it != products.end())
+				return it->second;
+			auto &entry = products[mul];
+			entry.first = sigmap(mul->getPort(ID::Y));
+			for (int i = GetSize(entry.first) - 1; i >= 0; i--)
+				entry.second[entry.first[i]] = i;
+			return entry;
+		};
+		auto keep = [&](const Operand &op) {
+			const SigSpec &sig = op.sig;
+			bool is_signed = op.is_signed, neg = op.negate;
+			int offset = op.offset;
+			// Note where the unsigned product bits in a run land
+			if (opt.fma_chains && !neg && !is_signed) {
+				bool any = false;
+				for (int i = 0; i < GetSize(sig);) {
+					auto d = sig[i].wire ? bit_driver.find(sig[i]) : bit_driver.end();
+					Cell *mul = d != bit_driver.end() && d->second->type == ID($mul) &&
+							!d->second->getParam(ID::A_SIGNED).as_bool() &&
+							!d->second->getParam(ID::B_SIGNED).as_bool() ? d->second : nullptr;
+					if (!mul) {
+						i++;
+						continue;
+					}
+					const SigSpec &y = product(mul).first;
+					int k = product(mul).second.at(sig[i]);
+					int j = i + 1;
+					while (j < GetSize(sig) && k + j - i < GetSize(y) && sig[j] == y[k + j - i])
+						j++;
+					pieces[mul].push_back({k, j - i, offset + i - k});
+					i = j;
+					any = true;
+				}
+				if (any)
+					held.push_back(GetSize(operands));
+			}
+			operands.push_back(op);
+			if (neg)
+				neg_offsets.push_back(offset);
+		};
 
 		for (auto cell : chain) {
 			bool cell_neg = negated.count(cell) ? negated[cell] : false;
@@ -761,6 +1205,9 @@ struct ArithTreeWorker {
 				bool port_signed = cell->getParam(name == ID::A ? ID::A_SIGNED : ID::B_SIGNED).as_bool();
 				bool neg = cell_neg ^ (name == ID::B && b_sub);
 				auto take = [&](SigSpec sig, bool is_signed, int offset) {
+					// The zero a negation subtracts from adds nothing, so it takes no row
+					if (name == ID::A && negs.count(cell->name) && sig.is_fully_zero())
+						return;
 					// Constant-zero low bits only scale the operand, and
 					// -(v << k) == (-v) << k, so move them into the column
 					// either way. A product added at a bit offset reaches the
@@ -769,44 +1216,47 @@ struct ArithTreeWorker {
 						sig.remove(0, 1);
 						offset++;
 					}
-					// Note where the unsigned product bits in a run land
-					if (opt.fma_chains && !neg && !is_signed) {
-						bool any = false;
-						for (int i = 0; i < GetSize(sig);) {
-							auto d = sig[i].wire ? bit_driver.find(sig[i]) : bit_driver.end();
-							Cell *mul = d != bit_driver.end() && d->second->type == ID($mul) &&
-									!d->second->getParam(ID::A_SIGNED).as_bool() &&
-									!d->second->getParam(ID::B_SIGNED).as_bool() ? d->second : nullptr;
-							if (!mul) {
-								i++;
-								continue;
-							}
-							SigSpec y = sigmap(mul->getPort(ID::Y));
-							int k = 0;
-							while (y[k] != sig[i])
-								k++;
-							int j = i + 1;
+					Operand op = {sig, is_signed, neg, SigSpec(), false, offset};
+					std::vector<std::pair<Operand, Cell *>> cuts;
+					bool any = false;
+					for (int i = 0; opt.const_digits && i < GetSize(sig);) {
+						Cell *mul = const_mul(sig[i]);
+						int j = i + 1;
+						if (mul) {
+							const SigSpec &y = product(mul).first;
+							int k = product(mul).second.at(sig[i]);
 							while (j < GetSize(sig) && k + j - i < GetSize(y) && sig[j] == y[k + j - i])
 								j++;
-							pieces[mul].push_back({k, j - i, offset + i - k});
-							i = j;
-							any = true;
-						}
-						if (any)
-							held.push_back(GetSize(operands));
+							while (j < GetSize(sig) && sig[j] == sig[j - 1])
+								j++;
+						} else
+							while (j < GetSize(sig) && !const_mul(sig[j]))
+								j++;
+						cuts.push_back({{sig.extract(i, j - i), is_signed && j == GetSize(sig), neg, SigSpec(), false, offset + i}, mul});
+						any |= mul != nullptr;
+						i = j;
 					}
-					operands.push_back({sig, is_signed, neg, SigSpec(), false, offset});
-					if (neg)
-						neg_offsets.push_back(offset);
+					if (!any) {
+						keep(op);
+						return;
+					}
+					for (auto &[piece, mul] : cuts)
+						if (mul)
+							const_pieces[mul].push_back(piece);
+					cut_runs.push_back({op, cuts});
 				};
 
 				// A signed port extends from its own MSB, so its runs are not
 				// independent columns; the link rules keep such a port either
-				// whole or entirely covered by one link.
+				// whole or entirely covered by one link. Under -signed-links the
+				// link may also top it, carrying the sign through its own operands
+				// and leaving the runs below it to read unsigned.
 				if (port_signed || !opt.bit_offsets) {
-					if (!overlaps(port, chain_bits))
+					bool linked = overlaps(port, chain_bits);
+					if (!linked)
 						take(port, port_signed, base);
-					continue;
+					if (!linked || !(port_signed && opt.bit_offsets && opt.signed_links))
+						continue;
 				}
 
 				// Split the port into maximal runs of bits no chain cell drives.
@@ -821,10 +1271,46 @@ struct ArithTreeWorker {
 					int j = i + 1;
 					while (j < GetSize(port) && !chain_bits.count(port[j]))
 						j++;
-					take(port.extract(i, j - i), false, base + i);
+					// The zeros a signed port shifts its link up by add nothing
+					if (!port_signed || !port.extract(i, j - i).is_fully_zero())
+						take(port.extract(i, j - i), false, base + i);
 					i = j;
 				}
 			}
+		}
+
+		// A balanced tree passes a product's low bits up a level, so the chain can read it in
+		// pieces. Rejoined at one column, low pieces read exactly, they expand as one read; a
+		// run left with no product expanded stays whole.
+		pool<Cell *> expanded;
+		for (auto &[mul, ps] : const_pieces) {
+			const SigSpec &y = product(mul).first;
+			const dict<SigBit, int> &pos = product(mul).second;
+			SigSpec whole;
+			auto at = [&](const Operand &op) { return pos.at(op.sig[0]); };
+			std::sort(ps.begin(), ps.end(), [&](const Operand &l, const Operand &r) { return at(l) < at(r); });
+			bool ok = true;
+			for (int i = 0; ok && i < GetSize(ps); i++) {
+				const Operand &op = ps[i];
+				int a = at(op);
+				ok = a == GetSize(whole) && op.negate == ps[0].negate && op.offset - a == ps[0].offset &&
+				     (i == GetSize(ps) - 1 || (!op.is_signed && a + GetSize(op.sig) <= GetSize(y) &&
+							       op.sig == y.extract(a, GetSize(op.sig))));
+				whole.append(op.sig);
+			}
+			if (ok && take_digits(whole, ps.back().is_signed, ps[0].negate, ps[0].offset, width, operands, neg_offsets,
+					      chain_fused))
+				expanded.insert(mul);
+		}
+		for (auto &[run, cuts] : cut_runs) {
+			bool any = false;
+			for (auto &cut : cuts)
+				any |= expanded.count(cut.second) > 0;
+			if (!any)
+				keep(run);
+			for (auto &[piece, mul] : cuts)
+				if (any && !expanded.count(mul))
+					keep(piece);
 		}
 
 		// A product read whole enters as its partial-product rows, on the narrower
@@ -915,15 +1401,23 @@ struct ArithTreeWorker {
 	}
 
 	// Two's complement of an operand at column k is ~value plus 2**k, so the
-	// correction row is the sum of those bits rather than a count of negated operands
-	static SigSpec neg_correction(const std::vector<int> &offsets, int width)
+	// correction row is the sum of those bits rather than a count of negated operands.
+	// -sext-const subtracts 2**k for each sign bit at column k as well.
+	static SigSpec correction(const std::vector<int> &plus, const std::vector<int> &minus, int width)
 	{
 		std::vector<State> bits(width, State::S0);
-		for (int offset : offsets)
+		for (int offset : plus)
 			for (int i = offset; i < width; i++) {
 				bool carry = (bits[i] == State::S1);
 				bits[i] = carry ? State::S0 : State::S1;
 				if (!carry)
+					break;
+			}
+		for (int offset : minus)
+			for (int i = offset; i < width; i++) {
+				bool borrow = (bits[i] == State::S0);
+				bits[i] = borrow ? State::S1 : State::S0;
+				if (!borrow)
 					break;
 			}
 		return SigSpec(Const(bits));
@@ -943,12 +1437,41 @@ struct ArithTreeWorker {
 		std::vector<Row> rows;
 		IdString cell_name = cell->name;
 
+		// -sext-const: a signed w-bit x is x with its MSB inverted, read unsigned, less
+		// 2**(w-1). Those constants share the correction row instead of each operand
+		// copying its sign bit up every column, which pays once two would extend or a
+		// correction row is due anyway.
+		auto extends = [&](const Operand &op) {
+			return GetSize(op.factor_b) == 0 && op.is_signed && GetSize(op.sig) > 0 && GetSize(op.sig) < width - op.offset;
+		};
+		int extending = opt.sext_const ? std::count_if(operands.begin(), operands.end(), extends) : 0;
+		// A negated product adds its correction below, so it counts as one already due
+		bool corrected = !neg_offsets.empty() || std::any_of(operands.begin(), operands.end(), [&](const Operand &op) {
+					 return GetSize(op.factor_b) && op.negate && op.offset < width;
+				 });
+		bool sext_const = extending >= (corrected ? 1 : 2);
+		std::vector<int> sign_offsets;
+
 		for (auto &op : operands) {
 			// Columns the operand can still reach; one based at or above the result
 			// MSB contributes nothing, and its negation correction cancels too
 			int body = width - op.offset;
 			if (body <= 0)
 				continue;
+
+			if (sext_const && extends(op)) {
+				// ~sext(x) is sext(~x), so a negated operand inverts all but the MSB
+				int w = GetSize(op.sig);
+				SigSpec low = op.sig.extract(0, w - 1), msb = op.sig.extract(w - 1);
+				if (op.negate && w > 1)
+					low = module->Not(NEW_ID2_SUFFIX("not"), low); // SILIMATE: Improve the naming
+				else if (!op.negate)
+					msb = module->Not(NEW_ID2_SUFFIX("not"), msb); // SILIMATE: Improve the naming
+				low.append(msb);
+				pool.push_back({scale(low, op.offset), arrival(op.sig) + 1});
+				sign_offsets.push_back(op.offset + w - 1);
+				continue;
+			}
 
 			if (GetSize(op.factor_b) == 0) {
 				// Additive operand
@@ -1019,8 +1542,8 @@ struct ArithTreeWorker {
 		for (auto &line : lines)
 			pool.push_back({SigSpec(line.bits), line.last});
 
-		if (!neg_offsets.empty())
-			pool.push_back({neg_correction(neg_offsets, width), 0});
+		if (!neg_offsets.empty() || !sign_offsets.empty())
+			pool.push_back({correction(neg_offsets, sign_offsets, width), 0});
 
 		rebase_depths(pool);
 		return pool;
@@ -1153,13 +1676,29 @@ struct ArithTreeWorker {
 		auto parent_of = find_parents(candidates, link_off);
 		auto [children_of, has_parent] = invert_parent_map(parent_of);
 
-		pool<Cell *> to_remove;
-		for (auto root : candidates) {
-			if (has_parent.count(root) || to_remove.count(root))
-				continue; // Not a tree root
+		std::vector<Cell *> roots;
+		for (auto cell : candidates)
+			if (!has_parent.count(cell))
+				roots.push_back(cell);
 
-			if (GetSize(root->getPort(ID::Y)) < opt.min_width)
+		// -neg-links: a negation whose chain is refused leaves the sum it negates to reduce
+		// on its own, as it would have without the flag
+		auto refuse = [&](Cell *root) {
+			if (negs.count(root->name) && children_of.count(root))
+				for (auto child : children_of.at(root))
+					roots.push_back(child);
+		};
+
+		pool<Cell *> to_remove;
+		for (int i = 0; i < GetSize(roots); i++) {
+			Cell *root = roots[i];
+			if (to_remove.count(root))
 				continue;
+
+			if (GetSize(root->getPort(ID::Y)) < opt.min_width) {
+				refuse(root);
+				continue;
+			}
 
 			pool<Cell *> chain = collect_chain(root, children_of);
 			if (chain.size() < 2)
@@ -1169,8 +1708,29 @@ struct ArithTreeWorker {
 			std::vector<int> neg_offsets;
 			pool<Cell *> chain_fused;
 			auto operands = extract_chain_operands(chain, root, parent_of, link_off, neg_offsets, chain_fused);
-			if (operands.size() < 3 && chain_fused.empty())
+			if (operands.size() < 3 && chain_fused.empty()) {
+				refuse(root);
 				continue;
+			}
+
+			// -signed-links: a sum that can go negative, read into a wider result, carries
+			// its sign through every column above the bits its operands need. It reduces
+			// at that width instead, and its MSB extends it; -min-width then judges the
+			// adder the tree actually replaces.
+			SigSpec y = root->getPort(ID::Y);
+			int w = GetSize(y);
+			if (opt.signed_links) {
+				Range r = operands_range(operands);
+				for (int n = 1; r.known && r.lo < 0 && n < w; n++)
+					if (fits(r, n, true)) {
+						w = n;
+						break;
+					}
+				if (w < opt.min_width) {
+					refuse(root);
+					continue;
+				}
+			}
 
 			// Only -bit-offsets can put an operand above the result LSB, so this
 			// counts what the flag actually recovered on this chain
@@ -1179,24 +1739,34 @@ struct ArithTreeWorker {
 				if (op.offset != 0)
 					weighted++;
 			if (weighted)
-				log("Reduced %d weighted operand(s) into the tree at %s.\n", weighted, log_id(root));
+				log("Reduced %d weighted operand(s) into the tree at %s.\n", weighted, root);
 			int sext = 0;
 			for (auto c : chain)
 				if (sext_linked.count(c))
 					sext++;
 			if (sext)
-				log("Chained %d sign-extended difference(s) into the tree at %s.\n", sext, log_id(root));
+				log("Chained %d sign-extended difference(s) into the tree at %s.\n", sext, root);
 
 			for (auto c : chain)
 				to_remove.insert(c);
 
-			emit_tree(root, operands, root->getPort(ID::Y), neg_offsets);
+			if (w < GetSize(y)) {
+				module->connect(y.extract_end(w), SigSpec(y[w - 1], GetSize(y) - w));
+				y = y.extract(0, w);
+				narrowed++;
+			}
+			std::vector<Cell *> replaced(chain.begin(), chain.end()); // SILIMATE: the tree keeps their provenance
+			replaced.insert(replaced.end(), chain_fused.begin(), chain_fused.end());
+			SrcScope src_scope(module, replaced);
+			emit_tree(root, operands, y, neg_offsets);
 			for (auto mul : chain_fused)
 				fused.insert(mul);
 		}
 
 		if (!fused.empty())
 			log("Expanded %d product(s) into the trees of the chains reading them.\n", GetSize(fused));
+		if (narrowed)
+			log("Narrowed %d tree(s) to the width their operands' sum needs.\n", narrowed);
 		for (auto cell : fused)
 			to_remove.insert(cell);
 		for (auto cell : to_remove)
@@ -1225,6 +1795,7 @@ struct ArithTreeWorker {
 				continue;
 			if (!has_mul && operands.size() < 3)
 				continue;
+			SrcScope src_scope(module, {cell}); // SILIMATE: the tree keeps its provenance
 			emit_tree(cell, operands, cell->getPort(ID::Y), neg_offsets);
 			to_remove.insert(cell);
 		}
@@ -1304,6 +1875,40 @@ struct ArithTreePass : public Pass {
 		log("        as signed when its result is wider than both operands, so a - b + c\n");
 		log("        reduces as one tree instead of two carry-propagate adders.\n");
 		log("\n");
+		log("    -signed-links\n");
+		log("        Also chain a signed sum or difference into a consumer that reads it\n");
+		log("        as signed: as a whole signed port, from the top of one (with\n");
+		log("        -bit-offsets), or sign-extended by copies of its MSB (with\n");
+		log("        -bit-offsets -sext-links). The link must hold its exact result,\n");
+		log("        judged from its operands' value ranges, so the consumer's sign\n");
+		log("        extension matches the wider sum replacing it.\n");
+		log("        Low bits rejoined below a signed adder are followed up the chain to\n");
+		log("        its root. A tree whose operands hold its sum, which can go negative,\n");
+		log("        in fewer bits than the root's result reduces only those columns and\n");
+		log("        sign-extends the rest, and -min-width judges that width. Without it,\n");
+		log("        every signed adder narrower than its consumer ends a chain and keeps\n");
+		log("        its own carry-propagate adder.\n");
+		log("\n");
+		log("    -neg-links\n");
+		log("        Also chain a $neg as the difference 0 - A, under the same rules as a\n");
+		log("        $sub. Signed digits written as -(x << k) then reduce as one tree, as\n");
+		log("        the same digits written as subtractions do. A $neg that joins no\n");
+		log("        tree stays a $neg.\n");
+		log("\n");
+		log("    -sext-const\n");
+		log("        Add a signed operand narrower than the sum as its bits with the MSB\n");
+		log("        inverted, and fold the -2**(MSB column) that leaves into the constant\n");
+		log("        correction row, instead of copying its sign bit into every column\n");
+		log("        above. Applies when at least two operands would sign-extend, or one\n");
+		log("        would and the tree already has a correction row.\n");
+		log("\n");
+		log("    -const-digits\n");
+		log("        Take a $mul by a constant that only a chain reads as one shifted copy\n");
+		log("        of its other factor per nonzero digit of the constant's signed-digit\n");
+		log("        (non-adjacent) form, negated for a -1 digit. The product then joins\n");
+		log("        the chain's tree instead of keeping its own multiplier and final\n");
+		log("        adder. Pair it with -sext-const for signed factors.\n");
+		log("\n");
 		log("    -cell-fa\n");
 		log("        Schedule the tree at the depths of a cell library's full adder,\n");
 		log("        whose carry is one gate from any input and whose sum is two gates\n");
@@ -1339,7 +1944,7 @@ struct ArithTreePass : public Pass {
 				const std::string &v = args[++argidx];
 				if (v == "fa") { opt.strategy = CompressorTree::Strategy::FA_ONLY; }
 				else if (v == "42") { opt.strategy = CompressorTree::Strategy::PREFER_42; }
-				else { log_cmd_error("arith_tree: unknown -strategy '%s'\n", v.c_str()); }
+				else { log_cmd_error("arith_tree: unknown -strategy '%s'\n", v); }
 				continue;
 			}
 			if (arg == "-final" && argidx + 1 < args.size()) {
@@ -1348,7 +1953,7 @@ struct ArithTreePass : public Pass {
 				else if (v == "ripple") { opt.final_mode = CompressorTree::FinalMode::RIPPLE; }
 				else if (v == "prefix") { opt.final_mode = CompressorTree::FinalMode::PREFIX; }
 				else if (v == "prefix-cmos") { opt.final_mode = CompressorTree::FinalMode::PREFIX_CMOS; } // SILIMATE
-				else { log_cmd_error("arith_tree: unknown -final '%s'\n", v.c_str()); }
+				else { log_cmd_error("arith_tree: unknown -final '%s'\n", v); }
 				continue;
 			}
 			if (arg == "-no-fma") {
@@ -1371,8 +1976,24 @@ struct ArithTreePass : public Pass {
 				opt.sext_links = true;
 				continue;
 			}
+			if (arg == "-signed-links") {
+				opt.signed_links = true;
+				continue;
+			}
 			if (arg == "-cell-fa") {
 				opt.cell_fa = true;
+				continue;
+			}
+			if (arg == "-neg-links") {
+				opt.neg_links = true;
+				continue;
+			}
+			if (arg == "-sext-const") {
+				opt.sext_const = true;
+				continue;
+			}
+			if (arg == "-const-digits") {
+				opt.const_digits = true;
 				continue;
 			}
 			if (arg == "-min-width" && argidx + 1 < args.size()) {
@@ -1385,11 +2006,13 @@ struct ArithTreePass : public Pass {
 
 		int prefix_cmos = 0, prefix_kept = 0;
 		for (auto mod : design->selected_modules()) {
+			pool<IdString> negs = opt.neg_links ? neg_to_sub(mod) : pool<IdString>();
 			// Rejoining moves the parent's other operand up a column, which only -bit-offsets can chain
 			if (opt.bit_offsets)
-				rejoin_stripped_lsbs(mod);
-			ArithTreeWorker worker(opt, mod);
+				rejoin_stripped_lsbs(mod, opt.signed_links);
+			ArithTreeWorker worker(opt, mod, negs);
 			worker.run();
+			sub_to_neg(mod, negs);
 			prefix_cmos += worker.prefix_cmos;
 			prefix_kept += worker.prefix_kept;
 		}

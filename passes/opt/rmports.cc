@@ -161,7 +161,7 @@ struct RmportsPassPass : public Pass {
 			if(removed_ports.find(cell->type) == removed_ports.end())
 			{
 				// log("  Not touching instance \"%s\" because we didn't remove any ports from module \"%s\"\n",
-				//	cell->name.c_str(), cell->type.c_str());
+				//	cell->name, cell->type);
 				continue;
 			}
 
@@ -169,7 +169,7 @@ struct RmportsPassPass : public Pass {
 			for(auto p : ports_to_remove)
 			{
 				log("  Removing port \"%s\" from instance \"%s\"\n",
-					p.c_str(), cell->type.c_str());
+					module->twines().str(p), cell->type.str());
 				cell->unsetPort(p);
 			}
 		}
@@ -259,7 +259,7 @@ struct RmportsPassPass : public Pass {
 		// Print the ports out as we go through them
 		for(auto port : unused_ports)
 		{
-			log("  removing unused port %s\n", port);
+			log("  removing unused port %s\n", module->twines().str(port));
 			removed_ports[module->name].insert(port);
 
 			// Remove from ports list

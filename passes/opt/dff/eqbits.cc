@@ -388,7 +388,7 @@ struct EqBitsContext
 	void drop_all_classes(EqCandidates &cand)
 	{
 		log("opt_dff -sat: skipping all equivalent-flip-flop merges in module %s (solver effort budget "
-				"exhausted before the equivalences could be proven).\n", log_id(worker.module));
+				"exhausted before the equivalences could be proven).\n", worker.module);
 		cand.classes.clear();
 	}
 
@@ -574,10 +574,18 @@ struct EqBitsContext
 		for (auto &cls : cand.classes) {
 			if (GetSize(cls) < 2)
 				continue;
-			SigBit rep_q = cand.bits[cls[0]].q;
-			any_change = true;
-			for (int k = 1; k < GetSize(cls); k++) {
-				const EqBit &eb = cand.bits[cls[k]];
+			int rep = cls[0];
+			for (int idx : cls)
+				if (cand.bits[idx].cell->has_keep_attr()) {
+					rep = idx;
+					break;
+				}
+			SigBit rep_q = cand.bits[rep].q;
+			for (int idx : cls) {
+				const EqBit &eb = cand.bits[idx];
+				if (idx == rep || eb.cell->has_keep_attr())
+					continue;
+				any_change = true;
 				worker.initvals.remove_init(eb.q);
 				worker.module->connect(eb.q, rep_q);
 				remove_bits[eb.cell].insert(eb.idx);

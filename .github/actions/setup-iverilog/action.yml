@@ -28,17 +28,16 @@ runs:
       run: |
         git clone https://github.com/steveicarus/iverilog.git
         cd iverilog
+        git checkout 8b25229ed021c6c33a5ea7c050a42f799b95763a
         echo "IVERILOG_GIT=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
 
     - name: Get vcd2fst
       shell: bash
       run: |
-        git clone https://github.com/mmicko/libwave.git
         mkdir -p ${{ github.workspace }}/.local/
-        cd libwave
-        cmake . -DCMAKE_INSTALL_PREFIX=${{ github.workspace }}/.local
-        make -j$procs
-        make install
+        ./misc/vcd2fst/download.sh
+        cmake -S misc/vcd2fst -B build-vcd2fst -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=${{ github.workspace }}/.local
+        cmake --build build-vcd2fst -j$procs --target install
 
     - uses: actions/cache/restore@v6
       id: restore-iverilog

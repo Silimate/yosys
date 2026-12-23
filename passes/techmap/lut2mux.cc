@@ -78,7 +78,7 @@ struct Lut2muxPass : public Pass {
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override
 	{
 		log_header(design, "Executing LUT2MUX pass (convert $lut to $mux/$_MUX_).\n");
-		std::string message = "ARGS:"; for (auto &a: args) message += stringf(" [%s]", a.c_str()); log("%s\n", message);
+		std::string message = "ARGS:"; for (auto &a: args) message += stringf(" [%s]", a); log("%s\n", message);
 
 		size_t argidx;
 		bool word_mode = false;
@@ -97,7 +97,7 @@ struct Lut2muxPass : public Pass {
 			if (cell->type == ID($lut)) {
 				IdString cell_name = cell->name;
 				int count = lut2mux(cell, word_mode);
-				log("Converted %s.%s to %d MUX cells.\n", module, cell_name.unescape(), count);
+				log("Converted %s.%s to %d MUX cells.\n", module, PooledName(module, cell_name).unescape(), count);
 			}
 		}
 	}

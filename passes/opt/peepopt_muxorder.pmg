@@ -65,11 +65,6 @@ endmatch
 code op_y op_a op_b op_a_ext op_a_id op_b_id  mux_y mux_a mux_b mux_a_id mux_b_id
 	// Get mux signal
 	SigSpec mid; 
-	std::string op_y_name;
-	if (op_y.is_wire()) 
-		op_y_name = op_y.as_wire()->name.c_str();
-	else
-		op_y_name = op_y.as_string();
 
 	// Start by renaming the LHS of an eventual assign statement
 	// where the RHS is the OP output (that is getting rewired).
@@ -80,35 +75,18 @@ code op_y op_a op_b op_a_ext op_a_id op_b_id  mux_y mux_a mux_b mux_a_id mux_b_i
 	// OP output could be assigned
 	for (auto it = module->connections().begin(); it != module->connections().end(); ++it) {
 		RTLIL::SigSpec rhs = it->second;
-		if (rhs.is_wire()) {
-			const std::string& rhs_name = rhs.as_wire()->name.c_str();
-			if (rhs_name == op_y_name) {
-				RTLIL::SigSpec lhs = it->first;
-				if (lhs.is_wire()) {
-					const std::string& lhs_name =  lhs.as_wire()->name.c_str();
-					module->rename(lhs_name, module->uniquify("$" + lhs_name));
-					break;
-				}
+		if (rhs.is_wire() && rhs == op_y) {
+			RTLIL::SigSpec lhs = it->first;
+			if (lhs.is_wire()) {
+				module->rename(lhs.as_wire(), module->uniquify("$" + lhs.as_wire()->name.str()));
+				break;
 			}
 		}
 	}
 	// Alternatively, the port name could be a wire name
-	if (op_y.is_wire()) {
-		if (GetSize(op_y_name)) {
-			if (op_y_name[0] != '$') {
-				module->rename(op_y_name, module->uniquify("$" + op_y_name));
-			}
-		}
-	} else {
-		for (auto chunk : op_y.chunks()) {
-			if (chunk.is_wire()) {
-				const std::string& name = chunk.wire->name.c_str();
-				if (name[0] != '$') {
-					module->rename(name, module->uniquify("$" + name));
-				}
-			}
-		}
-	}
+	for (auto chunk : op_y.chunks())
+		if (chunk.is_wire() && chunk.wire->name.isPublic())
+			module->rename(chunk.wire, module->uniquify("$" + chunk.wire->name.str()));
 
 	// Create new mid wire
 	Cell *cell = mux;
@@ -139,9 +117,9 @@ code op_y op_a op_b op_a_ext op_a_id op_b_id  mux_y mux_a mux_b mux_a_id mux_b_i
 	module->connect(mux_y, op_y);
 
 	// Log, fixup, accept
-	log("muxorder pattern in %s: mux=%s, op=%s, optype=%s\n", log_id(module), log_id(mux), log_id(op), log_id(op->type));
+	log("muxorder pattern in %s: mux=%s, op=%s, optype=%s\n", module, mux, op, op->type.unescape());
 	op->fixup_parameters();
 	mux->fixup_parameters();
-	did_something = true;
+	pm_did_something = true;
 	accept;
 endcode

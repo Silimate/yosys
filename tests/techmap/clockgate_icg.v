@@ -15,3 +15,19 @@ module pdk_icg_neg( input ce, clkin, output clkout );
 			en = ce;
 	assign clkout = clkin | ~en;
 endmodule
+
+module pos_small(input CE, CLK, output GCLK);
+    reg ce_latched;
+    always @* begin
+        if (!CLK) ce_latched = CE;
+    end
+    assign GCLK = CLK & ce_latched;
+endmodule
+
+module neg_small(input CE, CLK, output GCLK);
+    reg ce_latched;
+    always @* begin
+        if (CLK) ce_latched = CE;
+    end
+    assign GCLK = CLK | !ce_latched;
+endmodule

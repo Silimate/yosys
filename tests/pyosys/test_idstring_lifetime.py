@@ -18,11 +18,16 @@ def get_top_module_idstring():
 	ys.run_pass("hierarchy -top spm", d)
 	external_idstring_holder_0 = d.top_module().name
 	for cell in d.top_module().cells_:
-		print(f"TARGETED: {cell}", flush=True)
 		external_idstring_holder_1 = cell
 		break
 	# d deallocates
 
 get_top_module_idstring()
-print(external_idstring_holder_0, flush=True)
-print(external_idstring_holder_1, flush=True)
+# SILIMATE: the text of a name outlives its design
+assert str(external_idstring_holder_0) == "\\spm"
+assert str(external_idstring_holder_1).startswith(("\\", "$"))
+assert str(d.top_module().name) == "\\spm"
+
+before_reset = d.top_module().name
+ys.run_pass("design -reset", d)
+assert str(before_reset) == "\\spm" # SILIMATE

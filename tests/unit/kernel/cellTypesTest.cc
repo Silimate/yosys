@@ -10,15 +10,16 @@ YOSYS_NAMESPACE_BEGIN
 
 TEST(CellTypesTest, basic)
 {
-	yosys_setup();
-	if (logger().empty()) logger().add_sink<ConsoleLogSink>();
 	CellTypes older;
 	NewCellTypes newer;
 	older.setup(nullptr);
 	newer.setup(nullptr);
-	older.setup_type(ID(bleh), {ID::G}, {ID::H, ID::I}, false, true);
-	newer.setup_type(ID(bleh), {ID::G}, {ID::H, ID::I}, false, true);
-	EXPECT_EQ(older.cell_known(ID(aaaaa)), newer.cell_known(ID(aaaaa)));
+	RTLIL::Design design;
+	IdString bleh = design.twines().add("\\bleh");
+	IdString aaaaa = design.twines().add("\\aaaaa");
+	older.setup_type(bleh, {ID::G}, {ID::H, ID::I}, false, true);
+	newer.setup_type(bleh, {ID::G}, {ID::H, ID::I}, false, true);
+	EXPECT_EQ(older.cell_known(aaaaa), newer.cell_known(aaaaa));
 	EXPECT_EQ(older.cell_known(ID($and)), newer.cell_known(ID($and)));
 	auto check_port = [&](auto type, auto port) {
 		EXPECT_EQ(older.cell_port_dir(type, port), newer.cell_port_dir(type, port));
@@ -68,12 +69,9 @@ TEST(CellTypesTest, basic)
 		ID($_FF_),
 	};
 
-	for (size_t i = 0; i < static_cast<size_t>(RTLIL::StaticId::STATIC_ID_END); i++) {
-		IdString type;
-		type.index_ = i;
-		EXPECT_EQ(older.cell_known(type), newer.cell_known(type));
-		if (older.cell_evaluable(type) != newer.cell_evaluable(type))
-			std::cout << type.str() << "\n";
+	for (size_t i = 0; i < static_cast<size_t>(STATIC_TWINE_END); i++) {
+		IdString type(i);
+		EXPECT_EQ(older.cell_known(type),     newer.cell_known(type));
 		EXPECT_EQ(older.cell_evaluable(type), newer.cell_evaluable(type));
 		for (auto port : StaticCellTypes::builder.cells.data()->inputs.ports)
 			check_port(type, port);
@@ -81,7 +79,31 @@ TEST(CellTypesTest, basic)
 			check_port(type, port);
 		EXPECT_EQ(expected_ff_types.count(type) > 0, StaticCellTypes::categories.is_ff(type));
 	}
-	yosys_shutdown();
+
+	const auto &categories = StaticCellTypes::categories;
+
+	const auto is_stateless_synthesizable = StaticCellTypes::Categories::meet(
+		categories.is_synthesizable, categories.is_stateless);
+
+	const auto synthesizable_kinds = StaticCellTypes::Categories::join(
+		categories.is_combinatorial, categories.is_ff, categories.is_mem);
+
+	StaticCellTypes::Categories::Category other;
+	other.set_id(ID($anyinit));
+	other.set_id(ID($initstate));
+	other.set_id(ID($fsm));
+	const auto stateful_kinds = StaticCellTypes::Categories::join(
+		other, categories.is_ff, categories.is_mem);
+	const auto expected_stateless = StaticCellTypes::Categories::meet(
+		categories.is_known, StaticCellTypes::Categories::complement(stateful_kinds));
+
+	for (size_t i = 0; i < static_cast<size_t>(STATIC_TWINE_END); i++) {
+		IdString type(i);
+		SCOPED_TRACE(ID::unescaped_str(type));
+		EXPECT_EQ(categories.is_combinatorial(type), is_stateless_synthesizable(type));
+		EXPECT_EQ(categories.is_synthesizable(type), synthesizable_kinds(type));
+		EXPECT_EQ(categories.is_stateless(type),     expected_stateless(type));
+	}
 }
 
 YOSYS_NAMESPACE_END

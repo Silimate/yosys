@@ -15,6 +15,7 @@ foreach (library simlib simcells)
 endforeach()
 
 yosys_core(kernel
+	bitpattern.cc
 	bitpattern.h
 	calc.cc
 	cellaigs.cc
@@ -42,6 +43,8 @@ yosys_core(kernel
 	functional.h
 	gzip.cc
 	gzip.h
+	hashcons.h
+	hashcons_impl.h
 	hashlib.h
 	io.cc
 	io.h
@@ -53,9 +56,11 @@ yosys_core(kernel
 	log_help.cc
 	log_help.h
 	macc.h
+	matcher.h
 	mem.cc
 	mem.h
 	modtools.h
+	newcelltypes.cc
 	newcelltypes.h
 	pattern.h
 	qcsat.cc
@@ -66,6 +71,8 @@ yosys_core(kernel
 	rtlil_bufnorm.cc
 	rtlil.cc
 	rtlil.h
+	rtlil_twine_compat.h
+	rtlil_twine_compat_impl.h
 	satgen.cc
 	satgen.h
 	scopeinfo.cc
@@ -78,6 +85,8 @@ yosys_core(kernel
 	threading.h
 	timinginfo.h
 	topo_scc.h
+	twine.cc
+	twine.h
 	unused_bits.h
 	utils.h
 	version.cc
@@ -127,6 +136,8 @@ yosys_core(kernel
 		ffmerge.h
 		fmt.h
 		gzip.h
+		hashcons.h
+		hashcons_impl.h
 		hashlib.h
 		io.h
 		json.h
@@ -137,6 +148,8 @@ yosys_core(kernel
 		qcsat.h
 		register.h
 		rtlil.h
+		rtlil_twine_compat.h
+		rtlil_twine_compat_impl.h
 		satgen.h
 		scopeinfo.h
 		sexpr.h
@@ -144,6 +157,7 @@ yosys_core(kernel
 		threading.h
 		timinginfo.h
 		topo_scc.h
+		twine.h
 		unused_bits.h
 		utils.h
 		yosys.h

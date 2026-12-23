@@ -198,7 +198,7 @@ struct AbcSigVal {
 };
 
 // REUSE_YOSYS_ABC_PROCESSES only works when ABC is built with ENABLE_READLINE.
-#if defined(__linux__) && defined(YOSYS_ENABLE_SPAWN) && defined(YOSYS_ENABLE_READLINE)
+#if defined(__linux__) && defined(YOSYS_ENABLE_SPAWN) && defined(YOSYS_ENABLE_READLINE) && !defined(YOSYS_LINK_ABC)
 #define REUSE_YOSYS_ABC_PROCESSES
 #endif
 
@@ -238,10 +238,10 @@ struct AbcProcess
 		int status;
 		int ret = waitpid(pid, &status, 0);
 		if (ret != pid) {
-			log_error("waitpid(%d) failed", pid);
+			log_error("waitpid(%d) failed\n", pid);
 		}
 		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-			log_error("ABC failed with status %X", status);
+			log_error("ABC failed with status %X\n", status);
 		}
 		if (from_child_pipe >= 0)
 			close(from_child_pipe);
@@ -253,12 +253,12 @@ std::optional<AbcProcess> spawn_abc(const char* abc_exe, DeferredLogs &logs) {
 	// fork()s.
 	int to_child_pipe[2];
 	if (pipe2(to_child_pipe, O_CLOEXEC) != 0) {
-		logs.log_error("pipe failed");
+		logs.log_error("pipe failed\n");
 		return std::nullopt;
 	}
 	int from_child_pipe[2];
 	if (pipe2(from_child_pipe, O_CLOEXEC) != 0) {
-		logs.log_error("pipe failed");
+		logs.log_error("pipe failed\n");
 		return std::nullopt;
 	}
 
@@ -271,39 +271,39 @@ std::optional<AbcProcess> spawn_abc(const char* abc_exe, DeferredLogs &logs) {
 
 	posix_spawn_file_actions_t file_actions;
 	if (posix_spawn_file_actions_init(&file_actions) != 0) {
-		logs.log_error("posix_spawn_file_actions_init failed");
+		logs.log_error("posix_spawn_file_actions_init failed\n");
 		return std::nullopt;
 	}
 
 	if (posix_spawn_file_actions_addclose(&file_actions, to_child_pipe[1]) != 0) {
-		logs.log_error("posix_spawn_file_actions_addclose failed");
+		logs.log_error("posix_spawn_file_actions_addclose failed\n");
 		return std::nullopt;
 	}
 	if (posix_spawn_file_actions_addclose(&file_actions, from_child_pipe[0]) != 0) {
-		logs.log_error("posix_spawn_file_actions_addclose failed");
+		logs.log_error("posix_spawn_file_actions_addclose failed\n");
 		return std::nullopt;
 	}
 	if (posix_spawn_file_actions_adddup2(&file_actions, to_child_pipe[0], STDIN_FILENO) != 0) {
-		logs.log_error("posix_spawn_file_actions_adddup2 failed");
+		logs.log_error("posix_spawn_file_actions_adddup2 failed\n");
 		return std::nullopt;
 	}
 	if (posix_spawn_file_actions_adddup2(&file_actions, from_child_pipe[1], STDOUT_FILENO) != 0) {
-		logs.log_error("posix_spawn_file_actions_adddup2 failed");
+		logs.log_error("posix_spawn_file_actions_adddup2 failed\n");
 		return std::nullopt;
 	}
 	if (posix_spawn_file_actions_addclose(&file_actions, to_child_pipe[0]) != 0) {
-		logs.log_error("posix_spawn_file_actions_addclose failed");
+		logs.log_error("posix_spawn_file_actions_addclose failed\n");
 		return std::nullopt;
 	}
 	if (posix_spawn_file_actions_addclose(&file_actions, from_child_pipe[1]) != 0) {
-		logs.log_error("posix_spawn_file_actions_addclose failed");
+		logs.log_error("posix_spawn_file_actions_addclose failed\n");
 		return std::nullopt;
 	}
 
 	char arg1[] = "-s";
 	char* argv[] = { strdup(abc_exe), arg1, nullptr };
 	if (0 != posix_spawnp(&result.pid, abc_exe, &file_actions, nullptr, argv, environ)) {
-		logs.log_error("posix_spawnp %s failed (errno=%s)", abc_exe, strerror(errno));
+		logs.log_error("posix_spawnp %s failed (errno=%s)\n", abc_exe, strerror(errno));
 		return std::nullopt;
 	}
 	free(argv[0]);
@@ -378,7 +378,8 @@ struct AbcModuleState {
 	int map_signal(const AbcSigMap &assign_map, RTLIL::SigBit bit, gate_type_t gate_type = G(NONE), int in1 = -1, int in2 = -1, int in3 = -1, int in4 = -1);
 	void mark_port(const AbcSigMap &assign_map, RTLIL::SigSpec sig);
 	bool prepare_cell(const AbcSigMap &assign_map, RTLIL::Cell *cell, bool keepff);
-	std::string remap_name(RTLIL::IdString abc_name, RTLIL::Wire **orig_wire = nullptr);
+	std::string remap_name(const std::string &abc_name, RTLIL::Wire **orig_wire = nullptr);
+	RTLIL::IdString remap_ref(RTLIL::Module *module, const std::string &abc_name);
 	void dump_loop_graph(FILE *f, int &nr, dict<int, pool<int>> &edges, pool<int> &workpool, std::vector<int> &in_counts);
 	void handle_loops(AbcSigMap &assign_map, RTLIL::Module *module);
 	void prepare_module(RTLIL::Design *design, RTLIL::Module *module, AbcSigMap &assign_map, const std::vector<RTLIL::Cell*> &cells,
@@ -648,7 +649,12 @@ bool AbcModuleState::prepare_cell(const AbcSigMap &assign_map, RTLIL::Cell *cell
 	return false;
 }
 
-std::string AbcModuleState::remap_name(RTLIL::IdString abc_name, RTLIL::Wire **orig_wire)
+RTLIL::IdString AbcModuleState::remap_ref(RTLIL::Module *module, const std::string &abc_name)
+{
+	return module->twines().add(remap_name(abc_name));
+}
+
+std::string AbcModuleState::remap_name(const std::string &abc_name, RTLIL::Wire **orig_wire)
 {
 	std::string abc_sname = abc_name.substr(1);
 	if (abc_sname.compare(0, 9, "new_ys__n") == 0)
@@ -667,7 +673,7 @@ std::string AbcModuleState::remap_name(RTLIL::IdString abc_name, RTLIL::Wire **o
 				const auto &bit = signal_bits.at(sid);
 				if (bit.wire != nullptr)
 				{
-					std::string s = stringf("\\%s_ix%d", bit.wire->name.c_str()+1, map_autoidx); // SILIMATE: Improve the naming
+					std::string s = stringf("\\%s_ix%d", bit.wire->name.str().substr(1), map_autoidx); // SILIMATE: Improve the naming
 					if (bit.wire->width != 1)
 						s += stringf("[%d]", bit.offset);
 					s += postfix;
@@ -783,9 +789,9 @@ void AbcModuleState::handle_loops(AbcSigMap &assign_map, RTLIL::Module *module)
 					id1 = id2;
 				else if (w2 == nullptr)
 					continue;
-				else if (w1->name[0] == '$' && w2->name[0] == '\\')
+				else if (!w1->name.isPublic() && w2->name.isPublic())
 					id1 = id2;
-				else if (w1->name[0] == '\\' && w2->name[0] == '$')
+				else if (w1->name.isPublic() && !w2->name.isPublic())
 					continue;
 				else if (edges[id1].size() < edges[id2].size())
 					id1 = id2;
@@ -971,8 +977,8 @@ struct abc_output_filter
 		int pi, po;
 		if (sscanf(line.c_str(), "Start-point = pi%d.  End-point = po%d.", &pi, &po) == 2) {
 			emit(stringf("Start-point = pi%d (%s).  End-point = po%d (%s).",
-					pi, state.pi_map.count(pi) ? state.pi_map.at(pi).c_str() : "???",
-					po, state.po_map.count(po) ? state.po_map.at(po).c_str() : "???"));
+					pi, state.pi_map.count(pi) ? state.pi_map.at(pi) : "???",
+					po, state.po_map.count(po) ? state.po_map.at(po) : "???"));
 			return;
 		}
 
@@ -1023,42 +1029,42 @@ void AbcModuleState::prepare_module(RTLIL::Design *design, RTLIL::Module *module
 		if (en_str.find(',') != std::string::npos) {
 			int pos = en_str.find(',');
 			arst_str = en_str.substr(pos+1);
-			arst_str = en_str.substr(0, pos);
+			en_str = en_str.substr(0, pos);
 		}
 		if (arst_str.find(',') != std::string::npos) {
 			int pos = arst_str.find(',');
 			srst_str = arst_str.substr(pos+1);
-			srst_str = arst_str.substr(0, pos);
+			arst_str = arst_str.substr(0, pos);
 		}
 		if (clk_str[0] == '!') {
 			clk_polarity = false;
 			clk_str = clk_str.substr(1);
 		}
-		if (module->wire(RTLIL::escape_id(clk_str)) != nullptr)
-			clk_sig = assign_map(module->wire(RTLIL::escape_id(clk_str)));
+		if (RTLIL::Wire *wire = module->wire(RTLIL::escape_id(clk_str)))
+			clk_sig = assign_map(wire);
 		if (en_str != "") {
 			if (en_str[0] == '!') {
 				en_polarity = false;
 				en_str = en_str.substr(1);
 			}
-			if (module->wire(RTLIL::escape_id(en_str)) != nullptr)
-				en_sig = assign_map(module->wire(RTLIL::escape_id(en_str)));
+			if (RTLIL::Wire *wire = module->wire(RTLIL::escape_id(en_str)))
+				en_sig = assign_map(wire);
 		}
 		if (arst_str != "") {
 			if (arst_str[0] == '!') {
 				arst_polarity = false;
 				arst_str = arst_str.substr(1);
 			}
-			if (module->wire(RTLIL::escape_id(arst_str)) != nullptr)
-				arst_sig = assign_map(module->wire(RTLIL::escape_id(arst_str)));
+			if (RTLIL::Wire *wire = module->wire(RTLIL::escape_id(arst_str)))
+				arst_sig = assign_map(wire);
 		}
 		if (srst_str != "") {
 			if (srst_str[0] == '!') {
 				srst_polarity = false;
 				srst_str = srst_str.substr(1);
 			}
-			if (module->wire(RTLIL::escape_id(srst_str)) != nullptr)
-				srst_sig = assign_map(module->wire(RTLIL::escape_id(srst_str)));
+			if (RTLIL::Wire *wire = module->wire(RTLIL::escape_id(srst_str)))
+				srst_sig = assign_map(wire);
 		}
 	}
 
@@ -1073,7 +1079,7 @@ void AbcModuleState::prepare_module(RTLIL::Design *design, RTLIL::Module *module
 	run_abc.per_run_tempdir_name += proc_program_prefix() + "yosys-abc-XXXXXX";
 	run_abc.per_run_tempdir_name = make_temp_dir(run_abc.per_run_tempdir_name);
 	log_header(design, "Extracting gate netlist of module `%s' to `%s/input.blif'..\n",
-			module->name.c_str(), replace_tempdir(run_abc.per_run_tempdir_name, config.global_tempdir_name, run_abc.per_run_tempdir_name, config.show_tempdir).c_str());
+			module->name, replace_tempdir(run_abc.per_run_tempdir_name, config.global_tempdir_name, run_abc.per_run_tempdir_name, config.show_tempdir));
 
 	if (config.abc_node_retention)
 		run_abc.abc_script = stringf("read_blif -M %d -r \"%s/input.blif\"; ", config.abc_max_node_retention_origins, run_abc.per_run_tempdir_name);
@@ -1091,7 +1097,7 @@ void AbcModuleState::prepare_module(RTLIL::Design *design, RTLIL::Module *module
 			merged_scl = convert_liberty_files_to_merged_scl(config.liberty_files, run_abc.dont_use_args, config.exe_file);
 		}
 		if (!merged_scl.empty()) {
-			run_abc.abc_script += stringf("read_scl \"%s\" ; ", merged_scl.c_str());
+			run_abc.abc_script += stringf("read_scl \"%s\" ; ", merged_scl);
 		} else if(!config.liberty_files.empty()) {
 			if (!config.abc_liberty_args.empty()) {
 				log("ABC: abc_liberty_args provided, using liberty format\n");
@@ -1228,40 +1234,41 @@ void AbcModuleState::prepare_module(RTLIL::Design *design, RTLIL::Module *module
 bool read_until_abc_done(abc_output_filter &filt, int fd, DeferredLogs &logs) {
 	std::string line;
 	char buf[1024];
+	bool seen_yosys_abc_done = false;
 	while (true) {
 		int ret;
 		do {
 			ret = read(fd, buf, sizeof(buf) - 1);
 		} while (ret == -1 && errno == EINTR);
 		if (ret < 0) {
-			logs.log_error("Failed to read from ABC, errno=%d", errno);
+			logs.log_error("Failed to read from ABC, errno=%d\n", errno);
 			return false;
 		}
 		if (ret == 0) {
-			logs.log_error("ABC exited prematurely");
+			logs.log_error("ABC exited prematurely\n");
 			return false;
 		}
 		char *start = buf;
 		char *end = buf + ret;
 		while (start < end) {
 			char *p = static_cast<char*>(memchr(start, '\n', end - start));
-			if (p == nullptr) {
-				break;
+			char *upto = p == nullptr ? end : p + 1;
+			line.append(start, upto - start);
+			start = upto;
+
+			if (line.empty() || line[line.size() - 1] != '\n') {
+				// No newline yet, wait for more text
+				continue;
 			}
-			line.append(start, p + 1 - start);
-			if (line.substr(0, 14) == "YOSYS_ABC_DONE") {
-				// Ignore any leftover output, there should only be a prompt perhaps
-				return true;
-			}
-			// If ABC aborted the sourced script, it returns to the prompt and will
-			// never print YOSYS_ABC_DONE. Treat this as a failed run, not a hang.
-			if (line.substr(0, 7) == "Error: ") {
-				logs.log_error("ABC: %s", line.c_str());
-				return false;
+			if (line.substr(0, 13) == "YOSYS_ABC_END") {
+				if (!seen_yosys_abc_done)
+					logs.log_error("ABC script did not complete successfully\n");
+				return seen_yosys_abc_done;
 			}
 			filt.next_line(line);
+			if (line.substr(0, 14) == "YOSYS_ABC_DONE")
+				seen_yosys_abc_done = true;
 			line.clear();
-			start = p + 1;
 		}
 		line.append(start, end - start);
 	}
@@ -1300,7 +1307,11 @@ void RunAbcState::write_signal_map()
 	}
 }
 
+#if defined(REUSE_YOSYS_ABC_PROCESSES)
 void RunAbcState::run(ConcurrentStack<AbcProcess> &process_pool)
+#else
+void RunAbcState::run(ConcurrentStack<AbcProcess> &)
+#endif
 {
 	std::string buffer = stringf("%s/input.blif", per_run_tempdir_name);
 	FILE *f = fopen(buffer.c_str(), "wt");
@@ -1439,8 +1450,10 @@ void RunAbcState::run(ConcurrentStack<AbcProcess> &process_pool)
 #ifdef YOSYS_LINK_ABC
 		string temp_stdouterr_name = stringf("%s/stdouterr.txt", per_run_tempdir_name);
 		FILE *temp_stdouterr_w = fopen(temp_stdouterr_name.c_str(), "w");
-		if (temp_stdouterr_w == NULL)
+		if (temp_stdouterr_w == NULL) {
 			logs.log_error("ABC: cannot open a temporary file for output redirection\n");
+			return;
+		}
 		fflush(stdout);
 		fflush(stderr);
 		FILE *old_stdout = fopen(temp_stdouterr_name.c_str(), "r"); // need any fd for renumbering
@@ -1491,7 +1504,8 @@ void RunAbcState::run(ConcurrentStack<AbcProcess> &process_pool)
 				}
 			std::string cmd = stringf(
 					"empty\n"
-					"source %s\n", tmp_script_name);
+					"source %s\n"
+					"echo YOSYS_ABC_END\n", tmp_script_name);
 			ret = write(process.to_child_pipe, cmd.c_str(), cmd.size());
 			if (ret != static_cast<int>(cmd.size())) {
 				logs.log_error("write failed\n");
@@ -1518,20 +1532,20 @@ void RunAbcState::run(ConcurrentStack<AbcProcess> &process_pool)
 void emit_global_input_files(const AbcConfig &config)
 {
 	if (!config.lut_costs.empty()) {
-		std::string buffer = stringf("%s/lutdefs.txt", config.global_tempdir_name.c_str());
+		std::string buffer = stringf("%s/lutdefs.txt", config.global_tempdir_name);
 		FILE *f = fopen(buffer.c_str(), "wt");
 		if (f == nullptr)
-			log_error("Opening %s for writing failed: %s\n", buffer.c_str(), strerror(errno));
+			log_error("Opening %s for writing failed: %s\n", buffer, strerror(errno));
 		for (int i = 0; i < GetSize(config.lut_costs); i++)
 			fprintf(f, "%d %d.00 1.00\n", i+1, config.lut_costs.at(i));
 		fclose(f);
 	} else {
 		auto &cell_cost = config.cmos_cost ? CellCosts::cmos_gate_cost() : CellCosts::default_gate_cost();
 
-		std::string buffer = stringf("%s/stdcells.genlib", config.global_tempdir_name.c_str());
+		std::string buffer = stringf("%s/stdcells.genlib", config.global_tempdir_name);
 		FILE *f = fopen(buffer.c_str(), "wt");
 		if (f == nullptr)
-			log_error("Opening %s for writing failed: %s\n", buffer.c_str(), strerror(errno));
+			log_error("Opening %s for writing failed: %s\n", buffer, strerror(errno));
 		// SILIMATE: -gate_delays gives a gate, or one pin of it, a delay other than 1
 		auto pins = [&](const std::string &gate, const char *phase) {
 			if (config.gate_delays.empty())
@@ -1616,15 +1630,15 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 		log_error("Can't open ABC output file `%s'.\n", buffer);
 
 	bool builtin_lib = run_abc.config.liberty_files.empty() && run_abc.config.genlib_files.empty();
-	RTLIL::Design *mapped_design = new RTLIL::Design;
-	parse_blif(mapped_design, ifs, builtin_lib ? ID(DFF) : ID(_dff_), map_autoidx);
+	RTLIL::Design mapped_design;
+	parse_blif(&mapped_design, ifs, ID(_dff_), map_autoidx);
 
 	ifs.close();
 
-	IdString node_retention_id = RTLIL::IdString("\\node_retention_sources");
+	IdString node_retention_id = mapped_design.twines().find("\\node_retention_sources");
 
 	log_header(design, "Re-integrating ABC results.\n");
-	RTLIL::Module *mapped_mod = mapped_design->module(ID(netlist));
+	RTLIL::Module *mapped_mod = mapped_design.module(ID::netlist);
 	if (mapped_mod == nullptr)
 		log_error("ABC output file does not contain a module `netlist'.\n");
 	SigMap mapped_sigmap(mapped_mod); // SILIMATE: Move mapped sigmap definition here
@@ -1640,9 +1654,8 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 			std::istringstream src_stream(sources_str);
 			std::string src_node;
 			while (src_stream >> src_node) {
-				IdString src_id = RTLIL::escape_id(src_node);
 				orig_wire = nullptr;
-				src_node = remap_name(src_id, &orig_wire);
+				src_node = remap_name(RTLIL::escape_id(src_node), &orig_wire);
 				if (orig_wire != nullptr) {
 						src_pool.insert(module_data->sig2src[module_data->sigmap(orig_wire)]);
 						src_pool.insert(orig_wire->get_src_attribute().c_str());
@@ -1652,7 +1665,7 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 			}
 			wire->add_strpool_attribute(ID::src, src_pool);
 		} else if (run_abc.config.abc_node_retention) {
-			log_warning("No node retention sources found for wire %s\n", w->name.c_str());
+			log_warning("No node retention sources found for wire %s\n", w->name);
 		}
 
 		if (markgroups) wire->attributes[ID::abcgroup] = map_autoidx;
@@ -1668,7 +1681,7 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 		pool<string> src_pool;
 		if (c->hasPort(ID::Y) || c->hasPort(ID::Q)) {
 			Wire *out_wire = c->getPort((c->hasPort(ID::Y)) ? ID::Y : ID::Q).as_wire();
-			Wire *remapped_out_wire = module->wire(remap_name(out_wire->name));
+			Wire *remapped_out_wire = module->wire(remap_ref(module, out_wire->name));
 			if (remapped_out_wire != nullptr) {
 				src_pool = remapped_out_wire->get_strpool_attribute(ID::src);
 			} else {
@@ -1676,12 +1689,12 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 			}
 		}
 
+		cell_stats[c->type.unescape()]++;
 		if (builtin_lib)
 		{
-			cell_stats[c->type.unescape()]++;
 			if (c->type.in(ID(ZERO), ID(ONE))) {
 				RTLIL::SigSig conn;
-				RTLIL::IdString name_y = remap_name(c->getPort(ID::Y).as_wire()->name);
+				IdString name_y = remap_ref(module, c->getPort(ID::Y).as_wire()->name);
 				conn.first = module->wire(name_y);
 				conn.second = RTLIL::SigSpec(c->type == ID(ZERO) ? 0 : 1, 1);
 				module->connect(conn);
@@ -1689,122 +1702,11 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 			}
 			if (c->type == ID(BUF)) {
 				RTLIL::SigSig conn;
-				RTLIL::IdString name_y = remap_name(c->getPort(ID::Y).as_wire()->name);
-				RTLIL::IdString name_a = remap_name(c->getPort(ID::A).as_wire()->name);
+				IdString name_y = remap_ref(module, c->getPort(ID::Y).as_wire()->name);
+				IdString name_a = remap_ref(module, c->getPort(ID::A).as_wire()->name);
 				conn.first = module->wire(name_y);
 				conn.second = module->wire(name_a);
 				module->connect(conn);
-				continue;
-			}
-			if (c->type == ID(NOT)) {
-				// SILIMATE: use word-level primitives
-				RTLIL::Cell *cell = module->addCell(remap_name(c->name), run_abc.config.word_mode ? ID($not) : ID($_NOT_));
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				for (auto name : {ID::A, ID::Y}) {
-					RTLIL::IdString remapped_name = remap_name(c->getPort(name).as_wire()->name);
-					cell->setPort(name, module->wire(remapped_name));
-				}
-				cell->add_strpool_attribute(ID::src, src_pool); // SILIMATE: set src attribute from wire pool
-				cell->fixup_parameters(); // SILIMATE: fix up parameters
-				design->select(module, cell);
-				continue;
-			}
-			if (c->type.in(ID(AND), ID(OR), ID(XOR), ID(NAND), ID(NOR), ID(XNOR), ID(ANDNOT), ID(ORNOT))) {
-				// SILIMATE: use word-level primitives
-				std::string cell_type;
-				if (c->type == ID(AND) && run_abc.config.word_mode)
-					cell_type = "$and";
-				else if (c->type == ID(OR) && run_abc.config.word_mode)
-					cell_type = "$or";
-				else if (c->type == ID(XOR) && run_abc.config.word_mode)
-					cell_type = "$xor";
-				else
-					cell_type = stringf("$_%s_", c->type.c_str()+1);
-
-				RTLIL::Cell *cell = module->addCell(remap_name(c->name), cell_type);
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				for (auto name : {ID::A, ID::B, ID::Y}) {
-					RTLIL::IdString remapped_name = remap_name(c->getPort(name).as_wire()->name);
-					cell->setPort(name, module->wire(remapped_name));
-				}
-				cell->add_strpool_attribute(ID::src, src_pool); // SILIMATE: set src attribute from wire pool
-				cell->fixup_parameters(); // SILIMATE: fix up parameters
-				design->select(module, cell);
-				continue;
-			}
-			if (c->type.in(ID(MUX), ID(NMUX))) {
-				// SILIMATE: use word-level primitives
-				std::string cell_type;
-				if (c->type == ID(MUX) && run_abc.config.word_mode)
-					cell_type = "$mux";
-				else
-					cell_type = stringf("$_%s_", c->type.c_str()+1);
-
-				RTLIL::Cell *cell = module->addCell(remap_name(c->name), cell_type);
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				for (auto name : {ID::A, ID::B, ID::S, ID::Y}) {
-					RTLIL::IdString remapped_name = remap_name(c->getPort(name).as_wire()->name);
-					cell->setPort(name, module->wire(remapped_name));
-				}
-				cell->add_strpool_attribute(ID::src, src_pool); // SILIMATE: set src attribute from wire pool
-				cell->fixup_parameters(); // SILIMATE: fix up parameters
-				design->select(module, cell);
-				continue;
-			}
-			if (c->type == ID(MUX4)) {
-				RTLIL::Cell *cell = module->addCell(remap_name(c->name), ID($_MUX4_));
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				for (auto name : {ID::A, ID::B, ID::C, ID::D, ID::S, ID::T, ID::Y}) {
-					RTLIL::IdString remapped_name = remap_name(c->getPort(name).as_wire()->name);
-					cell->setPort(name, module->wire(remapped_name));
-				}
-				cell->add_strpool_attribute(ID::src, src_pool); // SILIMATE: set src attribute from wire pool
-				design->select(module, cell);
-				continue;
-			}
-			if (c->type == ID(MUX8)) {
-				RTLIL::Cell *cell = module->addCell(remap_name(c->name), ID($_MUX8_));
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				for (auto name : {ID::A, ID::B, ID::C, ID::D, ID::E, ID::F, ID::G, ID::H, ID::S, ID::T, ID::U, ID::Y}) {
-					RTLIL::IdString remapped_name = remap_name(c->getPort(name).as_wire()->name);
-					cell->setPort(name, module->wire(remapped_name));
-				}
-				cell->add_strpool_attribute(ID::src, src_pool); // SILIMATE: set src attribute from wire pool
-				design->select(module, cell);
-				continue;
-			}
-			if (c->type == ID(MUX16)) {
-				RTLIL::Cell *cell = module->addCell(remap_name(c->name), ID($_MUX16_));
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				for (auto name : {ID::A, ID::B, ID::C, ID::D, ID::E, ID::F, ID::G, ID::H, ID::I, ID::J, ID::K,
-						ID::L, ID::M, ID::N, ID::O, ID::P, ID::S, ID::T, ID::U, ID::V, ID::Y}) {
-					RTLIL::IdString remapped_name = remap_name(c->getPort(name).as_wire()->name);
-					cell->setPort(name, module->wire(remapped_name));
-				}
-				cell->add_strpool_attribute(ID::src, src_pool); // SILIMATE: set src attribute from wire pool
-				design->select(module, cell);
-				continue;
-			}
-			if (c->type.in(ID(AOI3), ID(OAI3))) {
-				RTLIL::Cell *cell = module->addCell(remap_name(c->name), stringf("$_%s_", c->type.c_str()+1));
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				for (auto name : {ID::A, ID::B, ID::C, ID::Y}) {
-					RTLIL::IdString remapped_name = remap_name(c->getPort(name).as_wire()->name);
-					cell->setPort(name, module->wire(remapped_name));
-				}
-				cell->add_strpool_attribute(ID::src, src_pool); // SILIMATE: set src attribute from wire pool
-				design->select(module, cell);
-				continue;
-			}
-			if (c->type.in(ID(AOI4), ID(OAI4))) {
-				RTLIL::Cell *cell = module->addCell(remap_name(c->name), stringf("$_%s_", c->type.c_str()+1));
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				for (auto name : {ID::A, ID::B, ID::C, ID::D, ID::Y}) {
-					RTLIL::IdString remapped_name = remap_name(c->getPort(name).as_wire()->name);
-					cell->setPort(name, module->wire(remapped_name));
-				}
-				cell->add_strpool_attribute(ID::src, src_pool); // SILIMATE: set src attribute from wire pool
-				design->select(module, cell);
 				continue;
 			}
 			// SILIMATE: there is no 3- or 4-input XOR gate cell, so a wide XOR comes back as a reduction
@@ -1812,63 +1714,20 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 				RTLIL::SigSpec sig_a;
 				for (auto name : {ID::A, ID::B, ID::C, ID::D})
 					if (c->hasPort(name))
-						sig_a.append(module->wire(remap_name(c->getPort(name).as_wire()->name)));
-				RTLIL::SigSpec sig_y = module->wire(remap_name(c->getPort(ID::Y).as_wire()->name));
-				RTLIL::Cell *cell = c->type.in(ID(XNOR3), ID(XNOR4)) ? module->addReduceXnor(remap_name(c->name), sig_a, sig_y) :
-						module->addReduceXor(remap_name(c->name), sig_a, sig_y);
+						sig_a.append(module->wire(remap_ref(module, c->getPort(name).as_wire()->name)));
+				RTLIL::SigSpec sig_y = module->wire(remap_ref(module, c->getPort(ID::Y).as_wire()->name));
+				RTLIL::Cell *cell = c->type.in(ID(XNOR3), ID(XNOR4)) ? module->addReduceXnor(remap_ref(module, c->name), sig_a, sig_y) :
+						module->addReduceXor(remap_ref(module, c->name), sig_a, sig_y);
 				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
 				cell->add_strpool_attribute(ID::src, src_pool);
 				design->select(module, cell);
 				continue;
 			}
-			if (c->type == ID(DFF)) {
-				log_assert(clk_sig.size() == 1);
-				FfData ff(module, &initvals, remap_name(c->name));
-				ff.width = 1;
-				ff.is_fine = true;
-				ff.has_clk = true;
-				ff.pol_clk = clk_polarity;
-				ff.sig_clk = clk_sig;
-				if (en_sig.size() != 0) {
-					log_assert(en_sig.size() == 1);
-					ff.has_ce = true;
-					ff.pol_ce = en_polarity;
-					ff.sig_ce = en_sig;
-				}
-				RTLIL::Const init = mapped_initvals(c->getPort(ID::Q));
-				if (had_init)
-					ff.val_init = init;
-				else
-					ff.val_init = State::Sx;
-				if (arst_sig.size() != 0) {
-					log_assert(arst_sig.size() == 1);
-					ff.has_arst = true;
-					ff.pol_arst = arst_polarity;
-					ff.sig_arst = arst_sig;
-					ff.val_arst = init;
-				}
-				if (srst_sig.size() != 0) {
-					log_assert(srst_sig.size() == 1);
-					ff.has_srst = true;
-					ff.pol_srst = srst_polarity;
-					ff.sig_srst = srst_sig;
-					ff.val_srst = init;
-				}
-				ff.sig_d = module->wire(remap_name(c->getPort(ID::D).as_wire()->name));
-				ff.sig_q = module->wire(remap_name(c->getPort(ID::Q).as_wire()->name));
-				RTLIL::Cell *cell = ff.emit();
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				cell->add_strpool_attribute(ID::src, src_pool); // SILIMATE: set src attribute from wire pool
-				design->select(module, cell);
-				continue;
-			}
 		}
-		else
-			cell_stats[c->type.unescape()]++;
 
 		if (c->type.in(ID(_const0_), ID(_const1_))) {
 			RTLIL::SigSig conn;
-			conn.first = module->wire(remap_name(c->connections().begin()->second.as_wire()->name));
+			conn.first = module->wire(remap_ref(module, c->connections().begin()->second.as_wire()->name));
 			conn.second = RTLIL::SigSpec(c->type == ID(_const0_) ? 0 : 1, 1);
 			module->connect(conn);
 			continue;
@@ -1876,7 +1735,7 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 
 		if (c->type == ID(_dff_)) {
 			log_assert(clk_sig.size() == 1);
-			FfData ff(module, &initvals, remap_name(c->name));
+			FfData ff(module, &initvals, remap_ref(module, c->name));
 			ff.width = 1;
 			ff.is_fine = true;
 			ff.has_clk = true;
@@ -1884,6 +1743,7 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 			ff.sig_clk = clk_sig;
 			if (en_sig.size() != 0) {
 				log_assert(en_sig.size() == 1);
+				ff.has_ce = true;
 				ff.pol_ce = en_polarity;
 				ff.sig_ce = en_sig;
 			}
@@ -1894,18 +1754,20 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 				ff.val_init = State::Sx;
 			if (arst_sig.size() != 0) {
 				log_assert(arst_sig.size() == 1);
+				ff.has_arst = true;
 				ff.pol_arst = arst_polarity;
 				ff.sig_arst = arst_sig;
 				ff.val_arst = init;
 			}
 			if (srst_sig.size() != 0) {
 				log_assert(srst_sig.size() == 1);
+				ff.has_srst = true;
 				ff.pol_srst = srst_polarity;
 				ff.sig_srst = srst_sig;
 				ff.val_srst = init;
 			}
-			ff.sig_d = module->wire(remap_name(c->getPort(ID::D).as_wire()->name));
-			ff.sig_q = module->wire(remap_name(c->getPort(ID::Q).as_wire()->name));
+			ff.sig_d = module->wire(remap_ref(module, c->getPort(ID::D).as_wire()->name));
+			ff.sig_q = module->wire(remap_ref(module, c->getPort(ID::Q).as_wire()->name));
 			RTLIL::Cell *cell = ff.emit();
 			if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
 			cell->add_strpool_attribute(ID::src, src_pool); // SILIMATE: set src attribute from wire pool
@@ -1914,34 +1776,46 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 		}
 
 		if (c->type == ID($lut) && GetSize(c->getPort(ID::A)) == 1 && c->getParam(ID::LUT).as_int() == 2) {
-			SigSpec my_a = module->wire(remap_name(c->getPort(ID::A).as_wire()->name));
-			SigSpec my_y = module->wire(remap_name(c->getPort(ID::Y).as_wire()->name));
+			SigSpec my_a = module->wire(remap_ref(module, c->getPort(ID::A).as_wire()->name));
+			SigSpec my_y = module->wire(remap_ref(module, c->getPort(ID::Y).as_wire()->name));
 			module->connect(RTLIL::SigSig(my_a, my_y));
 			continue;
 		}
 
-		RTLIL::Cell *cell = module->addCell(remap_name(c->name), c->type);
+		RTLIL::IdString type;
+		if (builtin_lib && c->type.in(ID(NOT), ID(AND), ID(NAND), ID(OR), ID(NOR), ID(XOR), ID(XNOR), ID(ANDNOT), ID(ORNOT),
+				ID(AOI3), ID(OAI3), ID(AOI4), ID(OAI4), ID(MUX), ID(NMUX), ID(MUX4), ID(MUX8), ID(MUX16)))
+			// SILIMATE: use word-level primitives
+			type = !run_abc.config.word_mode ? module->twines().add(stringf("$_%s_", c->type.unescape())) :
+				c->type == ID(NOT) ? ID($not) : c->type == ID(AND) ? ID($and) : c->type == ID(OR) ? ID($or) :
+				c->type == ID(XOR) ? ID($xor) : c->type == ID(MUX) ? ID($mux) :
+				module->twines().add(stringf("$_%s_", c->type.unescape()));
+		else
+			type = module->twines().copy_from(mapped_design.twines(), c->type);
+		RTLIL::Cell *cell = module->addCell(remap_ref(module, c->name), type);
 		if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-		cell->parameters = c->parameters;
+		RTLIL::copy_attr_dict(cell->parameters, c->parameters, c->module->design, module->design);
 		for (auto &conn : c->connections()) {
 			RTLIL::SigSpec newsig;
 			for (auto &c : conn.second.chunks()) {
 				if (c.width == 0)
 					continue;
 				log_assert(c.width == 1);
-				newsig.append(module->wire(remap_name(c.wire->name)));
+				newsig.append(module->wire(remap_ref(module, c.wire->name)));
 			}
-			cell->setPort(conn.first, newsig);
+			cell->setPort(module->twines().copy_from(mapped_design.twines(), conn.first), newsig);
 		}
 		cell->add_strpool_attribute(ID::src, src_pool); // SILIMATE: set src attribute from wire pool
+		if (run_abc.config.word_mode && type.in(ID($not), ID($and), ID($or), ID($xor), ID($mux)))
+			cell->fixup_parameters(); // SILIMATE: fix up parameters
 		design->select(module, cell);
 	}
 
 	for (auto conn : mapped_mod->connections()) {
 		if (!conn.first.is_fully_const())
-			conn.first = module->wire(remap_name(conn.first.as_wire()->name));
+			conn.first = module->wire(remap_ref(module, conn.first.as_wire()->name));
 		if (!conn.second.is_fully_const())
-			conn.second = module->wire(remap_name(conn.second.as_wire()->name));
+			conn.second = module->wire(remap_ref(module, conn.second.as_wire()->name));
 		module->connect(conn);
 	}
 
@@ -1956,10 +1830,10 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 			RTLIL::SigSig conn;
 			if (si.type != G(NONE)) {
 				conn.first = signal_bits[si.id];
-				conn.second = module->wire(remap_name(buffer));
+				conn.second = module->wire(remap_ref(module, buffer));
 				out_wires++;
 			} else {
-				conn.first = module->wire(remap_name(buffer));
+				conn.first = module->wire(remap_ref(module, buffer));
 				conn.second = signal_bits[si.id];
 				in_wires++;
 			}
@@ -1969,7 +1843,6 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 	log("ABC RESULTS:           input signals: %8d\n", in_wires);
 	log("ABC RESULTS:          output signals: %8d\n", out_wires);
 
-	delete mapped_design;
 	finish();
 }
 
@@ -2033,7 +1906,7 @@ void assign_cell_connection_ports(RTLIL::Module *module, const std::vector<std::
 		if (f == nullptr) {
 			log("Opening %s for writing failed: %s\n", cdc_file.c_str(), strerror(errno));
 		} else {
-			fprintf(f, "# Clock domain crossing signals for module %s\n", log_id(module));
+			fprintf(f, "# Clock domain crossing signals for module %s\n", module->name.unescape().c_str());
 			for (auto &it : clock_domain_cross_signal_map) {
 				if (it.second.second >= 0)
 					fprintf(f, "%s domain %d -> domain %d\n", log_signal(it.first).c_str(), it.second.first, it.second.second);
@@ -2169,7 +2042,7 @@ struct AbcPass : public Pass {
 		log("        clock domains are automatically partitioned in clock domains and each\n");
 		log("        domain is passed through ABC independently.\n");
 		log("\n");
-		log("    -clk [!]<clock-signal-name>[,[!]<enable-signal-name>]\n");
+		log("    -clk [!]<clock-signal-name>[,[!]<enable-signal-name>[,[!]<arst-signal-name>[,[!]<srst-signal-name>]]]\n");
 		log("        use only the specified clock domain. this is like -dff, but only FF\n");
 		log("        cells that belong to the specified clock domain are used.\n");
 		log("\n");
@@ -2902,8 +2775,8 @@ struct AbcPass : public Pass {
 			}
 
 			// Advance autoidx by the clock domain count for multi-threaded determinism
-			int autoidx_base = autoidx;
-			autoidx.ensure_at_least(autoidx_base + GetSize(assigned_cells));
+			int autoidx_base = design->twines().autoidx();
+			design->twines().ensure_autoidx(autoidx_base + GetSize(assigned_cells));
 
 			int domain_index = 0;
 			for (auto &it : assigned_cells) {

@@ -1,0 +1,18 @@
+# An unknown module (VERI-1063 downgraded) takes its parameters from its instances, where
+# ordered ones have no name. They import as $1, $2, ..., as read_verilog names them, and its
+# one blackbox declares every instance's parameters, so hierarchy keeps each value as given.
+verific -set-warning VERI-1063
+verific -sv <<EOT
+module top(input [15:0] a, output [7:0] y, output [7:0] z, output [3:0] p, output [3:0] q);
+  undefined_mod #(2, 8) u0(.din(a), .out0(y), .out1(z));
+  undefined_mod #(.DEPTH(16)) u1(.din(a), .out0(p));
+  undefined_mod #(4) u2(.din(a), .out0(q));
+  defparam u2.WIDTH = 3;
+endmodule
+EOT
+verific -import top
+hierarchy -top top -check
+select -assert-mod-count 1 =A:blackbox
+select -assert-count 1 top/t:undefined_mod r:$1=2 %i r:$2=8 %i
+select -assert-count 1 top/t:undefined_mod r:DEPTH=16 %i
+select -assert-count 1 top/t:undefined_mod r:$1=4 %i r:WIDTH=3 %i

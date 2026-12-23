@@ -22,6 +22,12 @@
 
 USING_YOSYS_NAMESPACE
 
+// SILIMATE: name a new object after its memory, with a private ($) name
+static IdString mem_id(Module *module, IdString memid, const char *suffix)
+{
+	return module->uniquify(stringf("$%s_%s", memid.empty() ? "mem" : module->twines().str(memid).substr(1), suffix));
+}
+
 void Mem::remove() {
 	if (cell) {
 		module->remove(cell);
@@ -122,7 +128,7 @@ void Mem::emit() {
 		}
 		if (!cell) {
 			if (memid.empty())
-				memid = NEW_ID;
+				memid = PooledName(module->design, module->uniquify("$mem")); // SILIMATE: Improve the naming
 			cell = module->addCell(memid, ID($mem_v2));
 		}
 		cell->type = ID($mem_v2);
@@ -291,10 +297,8 @@ void Mem::emit() {
 		}
 		if (!mem) {
 			if (memid.empty())
-				memid = NEW_ID;
-			mem = new RTLIL::Memory;
-			mem->name = memid;
-			module->memories[memid] = mem;
+				memid = PooledName(module->design, module->uniquify("$mem")); // SILIMATE: Improve the naming
+			mem = module->addMemory(memid);
 		}
 		mem->width = width;
 		mem->start_offset = start_offset;
@@ -302,7 +306,7 @@ void Mem::emit() {
 		mem->attributes = attributes;
 		for (auto &port : rd_ports) {
 			if (!port.cell)
-				port.cell = module->addCell(NEW_ID, ID($memrd_v2));
+				port.cell = module->addCell(mem_id(module, memid, "memrd"), ID($memrd_v2)); // SILIMATE: Improve the naming
 			port.cell->type = ID($memrd_v2);
 			port.cell->attributes = port.attributes;
 			port.cell->parameters[ID::MEMID] = memid.str();
@@ -327,7 +331,7 @@ void Mem::emit() {
 		int idx = 0;
 		for (auto &port : wr_ports) {
 			if (!port.cell)
-				port.cell = module->addCell(NEW_ID, ID($memwr_v2));
+				port.cell = module->addCell(mem_id(module, memid, "memwr"), ID($memwr_v2)); // SILIMATE: Improve the naming
 			port.cell->type = ID($memwr_v2);
 			port.cell->attributes = port.attributes;
 			if (port.cell->parameters.count(ID::PRIORITY))
@@ -348,9 +352,12 @@ void Mem::emit() {
 		for (auto &init : inits) {
 			bool v2 = !init.en.is_fully_ones();
 			if (!init.cell)
-				init.cell = module->addCell(NEW_ID, v2 ? ID($meminit_v2) : ID($meminit));
-			else
+				init.cell = module->addCell(mem_id(module, memid, "meminit"), v2 ? ID($meminit_v2) : ID($meminit)); // SILIMATE: Improve the naming
+			else {
+				if (!v2)
+					init.cell->unsetPort(ID::EN);
 				init.cell->type = v2 ? ID($meminit_v2) : ID($meminit);
+			}
 			init.cell->attributes = init.attributes;
 			init.cell->parameters[ID::MEMID] = memid.str();
 			init.cell->parameters[ID::ABITS] = GetSize(init.addr);
@@ -361,8 +368,6 @@ void Mem::emit() {
 			init.cell->setPort(ID::DATA, init.data);
 			if (v2)
 				init.cell->setPort(ID::EN, init.en);
-			else
-				init.cell->unsetPort(ID::EN);
 		}
 	}
 }
@@ -544,9 +549,9 @@ void Mem::check() {
 namespace {
 
 	struct MemIndex {
-		dict<IdString, pool<Cell *>> rd_ports;
-		dict<IdString, pool<Cell *>> wr_ports;
-		dict<IdString, pool<Cell *>> inits;
+		dict<std::string, pool<Cell *>> rd_ports;
+		dict<std::string, pool<Cell *>> wr_ports;
+		dict<std::string, pool<Cell *>> inits;
 		MemIndex (Module *module) {
 			for (auto cell: module->cells()) {
 				if (cell->type.in(ID($memwr), ID($memwr_v2)))
@@ -560,14 +565,15 @@ namespace {
 	};
 
 	Mem mem_from_memory(Module *module, RTLIL::Memory *mem, const MemIndex &index) {
+		std::string memid = mem->name.str();
 		Mem res(module, mem->name, mem->width, mem->start_offset, mem->size);
 		res.packed = false;
 		res.mem = mem;
 		res.attributes = mem->attributes;
 		std::vector<bool> rd_transparent;
 		std::vector<int> wr_portid;
-		if (index.rd_ports.count(mem->name)) {
-			for (auto cell : index.rd_ports.at(mem->name)) {
+		if (index.rd_ports.count(memid)) {
+			for (auto cell : index.rd_ports.at(memid)) {
 				MemRd mrd;
 				bool is_compat = cell->type == ID($memrd);
 				mrd.cell = cell;
@@ -609,9 +615,9 @@ namespace {
 				rd_transparent.push_back(transparent);
 			}
 		}
-		if (index.wr_ports.count(mem->name)) {
+		if (index.wr_ports.count(memid)) {
 			std::vector<std::pair<int, MemWr>> ports;
-			for (auto cell : index.wr_ports.at(mem->name)) {
+			for (auto cell : index.wr_ports.at(memid)) {
 				MemWr mwr;
 				bool is_compat = cell->type == ID($memwr);
 				mwr.cell = cell;
@@ -654,9 +660,9 @@ namespace {
 				}
 			}
 		}
-		if (index.inits.count(mem->name)) {
+		if (index.inits.count(memid)) {
 			std::vector<std::pair<int, MemInit>> inits;
-			for (auto cell : index.inits.at(mem->name)) {
+			for (auto cell : index.inits.at(memid)) {
 				MemInit init;
 				init.cell = cell;
 				init.attributes = cell->attributes;
@@ -716,7 +722,7 @@ namespace {
 	}
 
 	Mem mem_from_cell(Cell *cell) {
-		Mem res(cell->module, cell->parameters.at(ID::MEMID).decode_string(),
+		Mem res(cell->module, cell->twines().add(cell->parameters.at(ID::MEMID).decode_string()),
 			cell->parameters.at(ID::WIDTH).as_int(),
 			cell->parameters.at(ID::OFFSET).as_int(),
 			cell->parameters.at(ID::SIZE).as_int()
@@ -755,12 +761,14 @@ namespace {
 		Const wr_wide_continuation = is_compat ? Const(State::S0, n_wr_ports) : cell->parameters.at(ID::WR_WIDE_CONTINUATION);
 		pool<IdString> bad_params;
 		if (!is_compat) {
+			// A parameter is at least 1 bit wide, even with no ports to describe
 			auto check_param_size = [&](IdString param_name, int expected_size) {
+				expected_size = std::max(1, expected_size);
 				const Const &param = cell->parameters.at(param_name);
 				if (GetSize(param) != expected_size) {
 					log_warning("Memory cell %s.%s (%s) has inconsistent parameter %s: expected size %d, got %d\n",
-						log_id(cell->module), log_id(cell), log_id(res.memid),
-						log_id(param_name), expected_size, GetSize(param));
+						cell->module, cell, PooledName(cell->module, res.memid).unescape(),
+						PooledName(cell->module, param_name).unescape(), expected_size, GetSize(param));
 					bad_params.insert(param_name);
 				}
 			};
@@ -921,6 +929,9 @@ Cell *Mem::extract_rdff(int idx, FfInitVals *initvals) {
 	if (!port.clk_enable)
 		return nullptr;
 
+	log_assert(module && module->design);
+	std::string memid_str = memid.str();
+
 	Cell *c;
 
 	// There are two ways to handle rdff extraction when transparency is involved:
@@ -957,7 +968,7 @@ Cell *Mem::extract_rdff(int idx, FfInitVals *initvals) {
 
 		if (width)
 		{
-			SigSpec sig_q = module->addWire(stringf("$%s$rdreg[%d]$q", memid, idx), width);
+			SigSpec sig_q = module->addWire(stringf("$%s$rdreg[%d]$q", memid_str, idx), width);
 			SigSpec sig_d;
 
 			int pos = 0;
@@ -967,7 +978,7 @@ Cell *Mem::extract_rdff(int idx, FfInitVals *initvals) {
 					port.addr[i] = sig_q[pos++];
 				}
 
-			c = module->addDff(stringf("$%s$rdreg[%d]", memid, idx), port.clk, sig_d, sig_q, port.clk_polarity);
+			c = module->addDff(stringf("$%s$rdreg[%d]", memid_str, idx), port.clk, sig_d, sig_q, port.clk_polarity);
 		} else {
 			c = nullptr;
 		}
@@ -976,7 +987,7 @@ Cell *Mem::extract_rdff(int idx, FfInitVals *initvals) {
 	{
 		log_assert(port.arst == State::S0 || port.srst == State::S0);
 
-		SigSpec async_d = module->addWire(stringf("$%s$rdreg[%d]$d", memid, idx), GetSize(port.data));
+		SigSpec async_d = module->addWire(stringf("$%s$rdreg[%d]$d", memid_str, idx), GetSize(port.data));
 		SigSpec sig_d = async_d;
 
 		for (int i = 0; i < GetSize(wr_ports); i++) {
@@ -999,7 +1010,7 @@ Cell *Mem::extract_rdff(int idx, FfInitVals *initvals) {
 						raddr = port.sub_addr(sub);
 					SigSpec addr_eq;
 					if (raddr != waddr)
-						addr_eq = module->Eq(stringf("$%s$rdtransen[%d][%d][%d]$d", memid, idx, i, sub), raddr, waddr);
+						addr_eq = module->Eq(stringf("$%s$rdtransen[%d][%d][%d]$d", memid_str, idx, i, sub), raddr, waddr);
 					int pos = 0;
 					int ewidth = width << min_wide_log2;
 					int wsub = wide_write ? sub : 0;
@@ -1012,10 +1023,10 @@ Cell *Mem::extract_rdff(int idx, FfInitVals *initvals) {
 						SigSpec other = port.transparency_mask[i] ? wport.data.extract(pos + wsub * width, epos-pos) : Const(State::Sx, epos-pos);
 						SigSpec cond;
 						if (raddr != waddr)
-							cond = module->And(stringf("$%s$rdtransgate[%d][%d][%d][%d]$d", memid, idx, i, sub, pos), wport.en[pos + wsub * width], addr_eq);
+							cond = module->And(stringf("$%s$rdtransgate[%d][%d][%d][%d]$d", memid_str, idx, i, sub, pos), wport.en[pos + wsub * width], addr_eq);
 						else
 							cond = wport.en[pos + wsub * width];
-						SigSpec merged = module->Mux(stringf("$%s$rdtransmux[%d][%d][%d][%d]$d", memid, idx, i, sub, pos), cur, other, cond);
+						SigSpec merged = module->Mux(stringf("$%s$rdtransmux[%d][%d][%d][%d]$d", memid_str, idx, i, sub, pos), cur, other, cond);
 						sig_d.replace(pos + rsub * width, merged);
 						pos = epos;
 					}
@@ -1023,7 +1034,7 @@ Cell *Mem::extract_rdff(int idx, FfInitVals *initvals) {
 			}
 		}
 
-		IdString name = stringf("$%s$rdreg[%d]", memid, idx);
+		IdString name = module->twines().add(stringf("$%s$rdreg[%d]", memid_str, idx));
 		FfData ff(module, initvals, name);
 		ff.width = GetSize(port.data);
 		ff.has_clk = true;
@@ -1161,7 +1172,7 @@ void Mem::emulate_priority(int idx1, int idx2, FfInitVals *initvals)
 			addr1 = port1.sub_addr(sub);
 		else
 			addr2 = port2.sub_addr(sub);
-		SigSpec addr_eq = module->Eq(NEW_ID, addr1, addr2);
+		SigSpec addr_eq = module->Eq(mem_id(module, memid, "prio_addr_eq"), addr1, addr2); // SILIMATE: Improve the naming
 		int ewidth = width << min_wide_log2;
 		int sub1 = wide1 ? sub : 0;
 		int sub2 = wide1 ? 0 : sub;
@@ -1173,9 +1184,9 @@ void Mem::emulate_priority(int idx1, int idx2, FfInitVals *initvals)
 			if (cache.count(key)) {
 				en1 = cache[key];
 			} else {
-				SigBit active2 = module->And(NEW_ID, addr_eq, en2);
-				SigBit nactive2 = module->Not(NEW_ID, active2);
-				en1 = cache[key] = module->And(NEW_ID, en1, nactive2);
+				SigBit active2 = module->And(mem_id(module, memid, "prio_active"), addr_eq, en2); // SILIMATE: Improve the naming
+				SigBit nactive2 = module->Not(mem_id(module, memid, "prio_inactive"), active2); // SILIMATE: Improve the naming
+				en1 = cache[key] = module->And(mem_id(module, memid, "prio_en"), en1, nactive2); // SILIMATE: Improve the naming
 			}
 		}
 	}
@@ -1199,8 +1210,8 @@ void Mem::emulate_transparency(int widx, int ridx, FfInitVals *initvals) {
 	// The write data FF doesn't need full reset/init behavior, as it'll be masked by
 	// the mux whenever this would be relevant.  It does, however, need to have the same
 	// clock enable signal as the read port.
-	SigSpec wdata_q = module->addWire(NEW_ID, GetSize(wport.data));
-	module->addDffe(NEW_ID, rport.clk, rport.en, wport.data, wdata_q, rport.clk_polarity, true);
+	SigSpec wdata_q = module->addWire(mem_id(module, memid, "trans_wdata_q"), GetSize(wport.data)); // SILIMATE: Improve the naming
+	module->addDffe(mem_id(module, memid, "trans_wdata_ff"), rport.clk, rport.en, wport.data, wdata_q, rport.clk_polarity, true); // SILIMATE: Improve the naming
 	for (int sub = 0; sub < (1 << max_wide_log2); sub += (1 << min_wide_log2)) {
 		SigSpec raddr = rport.addr;
 		SigSpec waddr = wport.addr;
@@ -1211,26 +1222,26 @@ void Mem::emulate_transparency(int widx, int ridx, FfInitVals *initvals) {
 				raddr = rport.sub_addr(sub);
 		SigSpec addr_eq;
 		if (raddr != waddr)
-			addr_eq = module->Eq(NEW_ID, raddr, waddr);
+			addr_eq = module->Eq(mem_id(module, memid, "trans_addr_eq"), raddr, waddr); // SILIMATE: Improve the naming
 		int pos = 0;
 		int ewidth = width << min_wide_log2;
 		int wsub = wide_write ? sub : 0;
 		int rsub = wide_write ? 0 : sub;
-		SigSpec rdata_a = module->addWire(NEW_ID, ewidth);
+		SigSpec rdata_a = module->addWire(mem_id(module, memid, "trans_rdata"), ewidth); // SILIMATE: Improve the naming
 		while (pos < ewidth) {
 			int epos = pos;
 			while (epos < ewidth && wport.en[epos + wsub * width] == wport.en[pos + wsub * width])
 				epos++;
 			SigSpec cond;
 			if (raddr != waddr)
-				cond = module->And(NEW_ID, wport.en[pos + wsub * width], addr_eq);
+				cond = module->And(mem_id(module, memid, "trans_cond"), wport.en[pos + wsub * width], addr_eq); // SILIMATE: Improve the naming
 			else
 				cond = wport.en[pos + wsub * width];
-			SigSpec cond_q = module->addWire(NEW_ID);
+			SigSpec cond_q = module->addWire(mem_id(module, memid, "trans_cond_q")); // SILIMATE: Improve the naming
 			// The FF for storing the bypass enable signal must be carefully
 			// constructed to preserve the overall init/reset/enable behavior
 			// of the whole port.
-			FfData ff(module, initvals, NEW_ID);
+			FfData ff(module, initvals, mem_id(module, memid, "trans_cond_ff")); // SILIMATE: Improve the naming
 			ff.width = 1;
 			ff.sig_q = cond_q;
 			ff.sig_d = cond;
@@ -1264,7 +1275,7 @@ void Mem::emulate_transparency(int widx, int ridx, FfInitVals *initvals) {
 			SigSpec cur = rdata_a.extract(pos, epos-pos);
 			SigSpec other = wdata_q.extract(pos + wsub * width, epos-pos);
 			SigSpec dest = rport.data.extract(pos + rsub * width, epos-pos);
-			module->addMux(NEW_ID, cur, other, cond_q, dest);
+			module->addMux(mem_id(module, memid, "trans_mux"), cur, other, cond_q, dest); // SILIMATE: Improve the naming
 			pos = epos;
 		}
 		rport.data.replace(rsub * width, rdata_a);
@@ -1410,8 +1421,8 @@ void Mem::widen_wr_port(int idx, int wide_log2) {
 			} else {
 				// May or may not write to this subword.
 				new_data.append(port.data);
-				SigSpec addr_eq = module->Eq(NEW_ID, addr_lo, cur_addr_lo);
-				SigSpec en = module->Mux(NEW_ID, Const(State::S0, GetSize(port.data)), port.en, addr_eq);
+				SigSpec addr_eq = module->Eq(mem_id(module, memid, "wide_addr_eq"), addr_lo, cur_addr_lo); // SILIMATE: Improve the naming
+				SigSpec en = module->Mux(mem_id(module, memid, "wide_en"), Const(State::S0, GetSize(port.data)), port.en, addr_eq); // SILIMATE: Improve the naming
 				new_en.append(en);
 			}
 		}
@@ -1426,11 +1437,11 @@ void Mem::emulate_rden(int idx, FfInitVals *initvals) {
 	auto &port = rd_ports[idx];
 	log_assert(port.clk_enable);
 	emulate_rd_ce_over_srst(idx);
-	Wire *new_data = module->addWire(NEW_ID, GetSize(port.data));
-	Wire *prev_data = module->addWire(NEW_ID, GetSize(port.data));
-	Wire *sel = module->addWire(NEW_ID);
-	FfData ff_sel(module, initvals, NEW_ID);
-	FfData ff_data(module, initvals, NEW_ID);
+	Wire *new_data = module->addWire(mem_id(module, memid, "rden_data"), GetSize(port.data)); // SILIMATE: Improve the naming
+	Wire *prev_data = module->addWire(mem_id(module, memid, "rden_prev_data"), GetSize(port.data)); // SILIMATE: Improve the naming
+	Wire *sel = module->addWire(mem_id(module, memid, "rden_sel")); // SILIMATE: Improve the naming
+	FfData ff_sel(module, initvals, mem_id(module, memid, "rden_sel_ff")); // SILIMATE: Improve the naming
+	FfData ff_data(module, initvals, mem_id(module, memid, "rden_data_ff")); // SILIMATE: Improve the naming
 	ff_sel.width = 1;
 	ff_sel.has_clk = true;
 	ff_sel.sig_clk = port.clk;
@@ -1478,7 +1489,7 @@ void Mem::emulate_rden(int idx, FfInitVals *initvals) {
 	}
 	ff_sel.emit();
 	ff_data.emit();
-	module->addMux(NEW_ID, prev_data, new_data, sel, port.data);
+	module->addMux(mem_id(module, memid, "rden_mux"), prev_data, new_data, sel, port.data); // SILIMATE: Improve the naming
 	port.data = new_data;
 	port.en = State::S1;
 }
@@ -1486,9 +1497,9 @@ void Mem::emulate_rden(int idx, FfInitVals *initvals) {
 void Mem::emulate_reset(int idx, bool emu_init, bool emu_arst, bool emu_srst, FfInitVals *initvals) {
 	auto &port = rd_ports[idx];
 	if (emu_init && !port.init_value.is_fully_undef()) {
-		Wire *sel = module->addWire(NEW_ID);
-		FfData ff_sel(module, initvals, NEW_ID);
-		Wire *new_data = module->addWire(NEW_ID, GetSize(port.data));
+		Wire *sel = module->addWire(mem_id(module, memid, "init_sel")); // SILIMATE: Improve the naming
+		FfData ff_sel(module, initvals, mem_id(module, memid, "init_sel_ff")); // SILIMATE: Improve the naming
+		Wire *new_data = module->addWire(mem_id(module, memid, "init_data"), GetSize(port.data)); // SILIMATE: Improve the naming
 		ff_sel.width = 1;
 		ff_sel.has_clk = true;
 		ff_sel.sig_clk = port.clk;
@@ -1527,14 +1538,14 @@ void Mem::emulate_reset(int idx, bool emu_init, bool emu_arst, bool emu_srst, Ff
 			}
 		}
 		ff_sel.emit();
-		module->addMux(NEW_ID, port.init_value, new_data, sel, port.data);
+		module->addMux(mem_id(module, memid, "init_mux"), port.init_value, new_data, sel, port.data); // SILIMATE: Improve the naming
 		port.data = new_data;
 		port.init_value = Const(State::Sx, GetSize(port.data));
 	}
 	if (emu_arst && port.arst != State::S0) {
-		Wire *sel = module->addWire(NEW_ID);
-		FfData ff_sel(module, initvals, NEW_ID);
-		Wire *new_data = module->addWire(NEW_ID, GetSize(port.data));
+		Wire *sel = module->addWire(mem_id(module, memid, "arst_sel")); // SILIMATE: Improve the naming
+		FfData ff_sel(module, initvals, mem_id(module, memid, "arst_sel_ff")); // SILIMATE: Improve the naming
+		Wire *new_data = module->addWire(mem_id(module, memid, "arst_data"), GetSize(port.data)); // SILIMATE: Improve the naming
 		ff_sel.width = 1;
 		ff_sel.has_clk = true;
 		ff_sel.sig_clk = port.clk;
@@ -1567,14 +1578,14 @@ void Mem::emulate_reset(int idx, bool emu_init, bool emu_arst, bool emu_srst, Ff
 			}
 		}
 		ff_sel.emit();
-		module->addMux(NEW_ID, port.arst_value, new_data, sel, port.data);
+		module->addMux(mem_id(module, memid, "arst_mux"), port.arst_value, new_data, sel, port.data); // SILIMATE: Improve the naming
 		port.data = new_data;
 		port.arst = State::S0;
 	}
 	if (emu_srst && port.srst != State::S0) {
-		Wire *sel = module->addWire(NEW_ID);
-		FfData ff_sel(module, initvals, NEW_ID);
-		Wire *new_data = module->addWire(NEW_ID, GetSize(port.data));
+		Wire *sel = module->addWire(mem_id(module, memid, "srst_sel")); // SILIMATE: Improve the naming
+		FfData ff_sel(module, initvals, mem_id(module, memid, "srst_sel_ff")); // SILIMATE: Improve the naming
+		Wire *new_data = module->addWire(mem_id(module, memid, "srst_data"), GetSize(port.data)); // SILIMATE: Improve the naming
 		ff_sel.width = 1;
 		ff_sel.has_clk = true;
 		ff_sel.sig_clk = port.clk;
@@ -1602,7 +1613,7 @@ void Mem::emulate_reset(int idx, bool emu_init, bool emu_arst, bool emu_srst, Ff
 			ff_sel.val_arst = State::S1;
 		}
 		ff_sel.emit();
-		module->addMux(NEW_ID, port.srst_value, new_data, sel, port.data);
+		module->addMux(mem_id(module, memid, "srst_mux"), port.srst_value, new_data, sel, port.data); // SILIMATE: Improve the naming
 		port.data = new_data;
 		port.srst = State::S0;
 	}
@@ -1616,7 +1627,7 @@ void Mem::emulate_rd_ce_over_srst(int idx) {
 		return;
 	}
 	port.ce_over_srst = false;
-	port.srst = module->And(NEW_ID, port.en, port.srst);
+	port.srst = module->And(mem_id(module, memid, "ce_over_srst"), port.en, port.srst); // SILIMATE: Improve the naming
 }
 
 void Mem::emulate_rd_srst_over_ce(int idx) {
@@ -1627,7 +1638,7 @@ void Mem::emulate_rd_srst_over_ce(int idx) {
 		return;
 	}
 	port.ce_over_srst = true;
-	port.en = module->Or(NEW_ID, port.en, port.srst);
+	port.en = module->Or(mem_id(module, memid, "srst_over_ce"), port.en, port.srst); // SILIMATE: Improve the naming
 }
 
 bool Mem::emulate_read_first_ok() {
@@ -1673,13 +1684,13 @@ void Mem::emulate_read_first(FfInitVals *initvals) {
 			rd_ports[i].transparency_mask[j] = true;
 		}
 	for (auto &port: wr_ports) {
-		Wire *new_data = module->addWire(NEW_ID, GetSize(port.data));
-		Wire *new_addr = module->addWire(NEW_ID, GetSize(port.addr));
+		Wire *new_data = module->addWire(mem_id(module, memid, "read_first_data"), GetSize(port.data)); // SILIMATE: Improve the naming
+		Wire *new_addr = module->addWire(mem_id(module, memid, "read_first_addr"), GetSize(port.addr)); // SILIMATE: Improve the naming
 		auto compressed = port.compress_en();
-		Wire *new_en = module->addWire(NEW_ID, GetSize(compressed.first));
-		FfData ff_data(module, initvals, NEW_ID);
-		FfData ff_addr(module, initvals, NEW_ID);
-		FfData ff_en(module, initvals, NEW_ID);
+		Wire *new_en = module->addWire(mem_id(module, memid, "read_first_en"), GetSize(compressed.first)); // SILIMATE: Improve the naming
+		FfData ff_data(module, initvals, mem_id(module, memid, "read_first_data_ff")); // SILIMATE: Improve the naming
+		FfData ff_addr(module, initvals, mem_id(module, memid, "read_first_addr_ff")); // SILIMATE: Improve the naming
+		FfData ff_en(module, initvals, mem_id(module, memid, "read_first_en_ff")); // SILIMATE: Improve the naming
 		ff_data.width = GetSize(port.data);
 		ff_data.has_clk = true;
 		ff_data.sig_clk = port.clk;

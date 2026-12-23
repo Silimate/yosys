@@ -321,7 +321,7 @@ struct ModIndex : public RTLIL::Monitor
 				log("  PRIMARY OUTPUT\n");
 			for (auto &port : it.second.ports)
 				log("  PORT: %s.%s[%d] (%s)\n", port.cell,
-						port.port.unescape(), port.offset, port.cell->type.unescape());
+						PooledName(module, port.port).unescape(), port.offset, port.cell->type.unescape());
 		}
 	}
 };
@@ -607,6 +607,40 @@ struct ModWalker
 	inline bool has_outputs(RTLIL::SigSpec sig) const {
 		pool<RTLIL::SigBit> result;
 		return get_outputs(result, sig);
+	}
+};
+
+// SILIMATE: while it lives, cells added to the module take the src of the cells they replace
+struct SrcScope : public RTLIL::Monitor
+{
+	RTLIL::Module *module;
+	pool<std::string> src;
+	pool<RTLIL::Cell*> added;
+
+	SrcScope(RTLIL::Module *module, const std::vector<RTLIL::Cell*> &replaced) : module(module)
+	{
+		for (auto cell : replaced)
+			for (auto &s : cell->get_strpool_attribute(ID::src))
+				src.insert(s);
+		module->monitors.insert(this);
+	}
+
+	~SrcScope()
+	{
+		module->monitors.erase(this);
+		for (auto cell : added)
+			cell->add_strpool_attribute(ID::src, src);
+	}
+
+	void notify_connect(RTLIL::Cell *cell, RTLIL::IdString, const RTLIL::SigSpec &old_sig, const RTLIL::SigSpec &new_sig) override
+	{
+		// The cell's only port: the first a new cell gets, or the last one Module::remove unsets
+		if (src.empty() || GetSize(cell->connections()) != 1)
+			return;
+		if (new_sig.empty())
+			added.erase(cell);
+		else if (old_sig.empty())
+			added.insert(cell);
 	}
 };
 
