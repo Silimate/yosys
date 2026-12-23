@@ -449,6 +449,8 @@ void simplemap_ff(RTLIL::Module *, RTLIL::Cell *cell)
 		FfData fff = ff.slice({i});
 		fff.is_fine = true;
 		fff.emit();
+		if (ff.width == 1) // SILIMATE: a one-bit flop keeps its name
+			ff.module->swap_names(cell, fff.cell);
 	}
 }
 

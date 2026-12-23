@@ -1,0 +1,12 @@
+# A one-bit flop keeps its name when it becomes a gate-level cell
+read_verilog -icells << EOT
+module top(input clk, input [2:0] d, output [2:0] q);
+\$dff #(.WIDTH(1), .CLK_POLARITY(1'b1)) bit_reg (.CLK(clk), .D(d[0]), .Q(q[0]));
+\$dff #(.WIDTH(2), .CLK_POLARITY(1'b1)) word_reg (.CLK(clk), .D(d[2:1]), .Q(q[2:1]));
+endmodule
+EOT
+simplemap
+select -assert-count 3 t:$_DFF_P_
+select -assert-count 1 c:bit_reg
+# the bits of a wider flop cannot share its name
+select -assert-none c:word_reg
