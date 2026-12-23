@@ -43,8 +43,6 @@ FstIndex::~FstIndex()
 		remove(tmp_file.c_str());
 }
 
-static const std::vector<std::string> wave_units = {"s", "ms", "us", "ns", "ps", "fs", "as", "zs"};
-
 FstData::FstData(std::string filename) : ctx(nullptr), max_handle(0)
 {
 	// Reuse an index built earlier in this process, or inherited from the parent by fork
@@ -73,32 +71,29 @@ FstData::FstData(std::string filename) : ctx(nullptr), max_handle(0)
 	}
 
 	auto idx = std::make_shared<FstIndex>();
-	if (external) {
+	#if defined(YOSYS_ENABLE_SPAWN)
+	std::string filename_trim = file_base_name(filename);
+	if (ext == ".vcd") {
+		filename_trim.erase(filename_trim.size()-4);
+		idx->tmp_file = make_temp_file(stringf("%s/converted_%s_XXXXXX.fst", get_base_tmpdir(), filename_trim));
+		std::string cmd = stringf("vcd2fst %s %s", filename, idx->tmp_file);
+		log("Exec: %s\n", cmd);
+		if (run_command(cmd) != 0)
+			log_cmd_error("Shell command failed!\n");
+		idx->fst_path = idx->tmp_file;
+	} else
+	#endif
 		idx->fst_path = filename;
-		idx->mtime = std::filesystem::last_write_time(filename);
-		idx->file_size = std::filesystem::file_size(filename);
+
+	const std::vector<std::string> g_units = { "s", "ms", "us", "ns", "ps", "fs", "as", "zs" };
+	if (external) {
 		readExternalHeader(*idx);
 	} else {
-		#if defined(YOSYS_ENABLE_SPAWN)
-		std::string filename_trim = file_base_name(filename);
-		if (ext == ".vcd") {
-			filename_trim.erase(filename_trim.size()-4);
-			idx->tmp_file = make_temp_file(stringf("%s/converted_%s_XXXXXX.fst", get_base_tmpdir(), filename_trim));
-			std::string cmd = stringf("vcd2fst %s %s", filename, idx->tmp_file);
-			log("Exec: %s\n", cmd);
-			if (run_command(cmd) != 0)
-				log_cmd_error("Shell command failed!\n");
-			idx->fst_path = idx->tmp_file;
-		} else
-		#endif
-			idx->fst_path = filename;
-
 		ctx = (fstReaderContext *)fstReaderOpen(idx->fst_path.c_str());
 		if (!ctx)
 			log_error("Error opening '%s' as FST file\n", idx->fst_path);
 		idx->max_handle = fstReaderGetMaxHandle(ctx);
 		idx->scale = (int)fstReaderGetTimescale(ctx);
-		extractVarNames(*idx);
 	}
 	max_handle = idx->max_handle;
 	int scale = idx->scale;
@@ -117,9 +112,11 @@ FstData::FstData(std::string filename) : ctx(nullptr), max_handle(0)
 		}
 	}
 	for (int i=0;i<zeros; i++) timescale_str += "0";
-	timescale_str += wave_units.at(unit);
+	timescale_str += g_units[unit];
 	idx->timescale_str = timescale_str;
 
+	// Walking hierarchy forces libfst to inflate it to a temp file, so this cache exists to do the work once.
+	if (!external) extractVarNames(*idx);
 	index = idx;
 	indexCache()[filename] = index;
 }
@@ -169,6 +166,8 @@ static std::string remove_spaces(std::string str)
 
 void FstData::readExternalHeader(FstIndex &idx)
 {
+	idx.mtime = std::filesystem::last_write_time(idx.fst_path);
+	idx.file_size = std::filesystem::file_size(idx.fst_path);
 	WaveformStream stream({"--header", idx.fst_path});
 	std::string line, error;
 	bool got_time = false;

@@ -18,13 +18,20 @@ inline void bind_waveform(pybind11::module_ &m)
 		}
 		return WaveformStream::Command{};
 	};
-	m.def("waveform_info", [](const std::string &filename) {
-		FstData data(filename);
-		py::list signals;
-		for (const auto &v : data.getVars())
-			signals.append(py::make_tuple(v.id, v.scope, v.name, v.width));
-		return py::make_tuple(data.getScale(), data.getStartTime(), data.getEndTime(), signals);
-	}, "Return the timescale exponent, time bounds and signal declarations.");
+	py::class_<FstVar>(m, "WaveformVar")
+		.def_readonly("id", &FstVar::id)
+		.def_readonly("scope", &FstVar::scope)
+		.def_readonly("name", &FstVar::name)
+		.def_readonly("width", &FstVar::width);
+	// Iterates over the index in place: a list of a large recording's signals would double its memory
+	py::class_<FstData>(m, "Waveform")
+		.def(py::init<std::string>())
+		.def_property_readonly("scale", &FstData::getScale, "Power of ten of one tick in seconds.")
+		.def_property_readonly("start", &FstData::getStartTime)
+		.def_property_readonly("end", &FstData::getEndTime)
+		.def("__iter__", [](const FstData &self) {
+			return py::make_iterator(self.getVars().begin(), self.getVars().end());
+		}, py::keep_alive<0, 1>());
 	py::class_<WaveformStream>(m, "FsdbChanges")
 		.def(py::init([](const std::string &file, py::iterable ids, uint64_t end) {
 			std::vector<uint32_t> handles;

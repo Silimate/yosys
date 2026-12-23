@@ -50,15 +50,16 @@ else:
               ["var", 2, "dut", "data[1:0]", 2, True]]
     events = [(0, 2, "xz"), (10, 1, "1"), (10, 2, "10")]
     waveform.write_text(json.dumps([header, events]))
-    scale, start, end, signals = ys.waveform_info(str(waveform))
-    assert (scale, start, end) == (-12, 0, 20)
-    assert signals == [(1, "dut", "clk", 1), (2, "dut", "data[1:0]", 2)]
+    recording = ys.Waveform(str(waveform))
+    assert (recording.scale, recording.start, recording.end) == (-12, 0, 20)
+    assert [(var.id, var.scope, var.name, var.width) for var in recording] == [
+        (1, "dut", "clk", 1), (2, "dut", "data[1:0]", 2)]
     assert list(ys.FsdbChanges(str(waveform), [2], 10)) == [(0, 2, "xz"), (10, 2, "10")]
     # A selection larger than a pipe buffer still reaches the reader whole.
     assert list(ys.FsdbChanges(str(waveform), [2] * 100000, 10)) == [(0, 2, "xz"), (10, 2, "10")]
     header[0][-1] = "100"
     waveform.write_text(json.dumps([header, events]))
-    assert ys.waveform_info(str(waveform))[2] == 100
+    assert ys.Waveform(str(waveform)).end == 100
     fixtures = Path(__file__).resolve().parents[1] / "sim"
     vcd = fixtures / "activity_window_base.vcd"
     variables = {}
