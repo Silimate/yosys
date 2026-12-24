@@ -830,15 +830,35 @@ struct ArithTreeWorker {
 		return false;
 	}
 
-	Cell *sole_chainable_consumer(Cell *cell, const pool<Cell *> &candidates, int &offset)
+	// The result bits a link's consumer has to read. Top bits the link's bound proves zero may go
+	// unread: opt_signif narrows the consumer past them before wreduce trims them, and dropping
+	// zeros loses nothing.
+	SigSpec live_bits(Cell *cell)
 	{
-		// Top bits a link's bound proves zero may go unread: opt_signif narrows the
-		// consumer past them before wreduce trims them, and dropping zeros loses nothing
 		SigSpec sig = sigmap(cell->getPort(ID::Y));
 		int live = GetSize(sig);
 		while (live > 1 && !fanout.count(sig[live - 1]) && fits_below(cell, live - 1))
 			live--;
-		sig = sig.extract(0, live);
+		return sig.extract(0, live);
+	}
+
+	// Whether the value `consumer` reads from a link is the exact sum of the link's operands. Only
+	// if the consumer zero-extends it: a sign-extended narrow link means something different from the
+	// full-width sum that replaces it. -signed-links: a signed port the link tops sign-extends it
+	// instead, which the sum replacing it matches when the link's bits hold that sum exactly as signed.
+	bool link_exact(Cell *link, Cell *consumer, IdString port, int offset, int width)
+	{
+		if (sext_linked.count(link))
+			return true;
+		if (opt.signed_links && consumer->getParam(port == ID::A ? ID::A_SIGNED : ID::B_SIGNED).as_bool())
+			return offset + width == GetSize(consumer->getPort(port)) && link_exact_signed(link, width);
+		return !consumer->getParam(ID::A_SIGNED).as_bool() && !consumer->getParam(ID::B_SIGNED).as_bool() &&
+		       !link_may_overflow(link);
+	}
+
+	Cell *sole_chainable_consumer(Cell *cell, const pool<Cell *> &candidates, int &offset)
+	{
+		SigSpec sig = live_bits(cell);
 		offset = 0;
 		Cell *consumer = nullptr;
 		for (auto bit : sig) {
@@ -888,33 +908,47 @@ struct ArithTreeWorker {
 		SigSpec own = sigmap(consumer->getPort(port));
 		own.remove(offset, GetSize(sig));
 		rest.append(own);
-		bool sext = false;
 		if (!rest.extract(sig).empty()) {
 			if (!opt.sext_links || !opt.bit_offsets || !sign_extends(consumer, port, offset, sig) ||
 			    !link_exact_signed(cell, GetSize(sig)))
 				return nullptr;
-			sext = true;
 			sext_linked.insert(cell);
 		}
-
-		// A link whose field stops below its consumer's MSB discards a carry the wider
-		// consumer would otherwise see, since (x % 2**link) % 2**parent == x % 2**parent
-		// only when parent <= offset + link. Flatten it anyway when the link cannot
-		// reach that carry, but only if the consumer zero-extends it: a sign-extended
-		// narrow link means something different from the full-width sum that replaces it.
-		// -signed-links: a signed port the link tops sign-extends it instead, which the
-		// sum replacing it matches when the link's bits hold that sum exactly as signed.
-		if (!sext && offset + GetSize(sig) < GetSize(consumer->getPort(ID::Y))) {
-			bool consumer_extends_unsigned = !consumer->getParam(ID::A_SIGNED).as_bool() &&
-			                                 !consumer->getParam(ID::B_SIGNED).as_bool();
-			bool reads_signed = consumer->getParam(port == ID::A ? ID::A_SIGNED : ID::B_SIGNED).as_bool();
-			if (opt.signed_links && reads_signed) {
-				if (offset + GetSize(sig) != GetSize(consumer->getPort(port)) || !link_exact_signed(cell, GetSize(sig)))
-					return nullptr;
-			} else if (!consumer_extends_unsigned || link_may_overflow(cell))
-				return nullptr;
-		}
 		return consumer;
+	}
+
+	// Drop the links that lose something. One whose field stops below the MSB of the sum at the
+	// root discards a carry the root would see, since (x % 2**link) % 2**root == x % 2**root only
+	// when root <= offset + link, unless it cannot reach that carry. The root's width is what
+	// counts, not its consumer's: a consumer that cannot overflow was judged on the link's
+	// truncated result, so it would not hide the carry the link's operands bring along.
+	void drop_lossy_links(dict<Cell *, Cell *> &parent_of, dict<Cell *, int> &link_off)
+	{
+		auto [children_of, has_parent] = invert_parent_map(parent_of);
+		std::vector<std::tuple<Cell *, int, int>> todo; // a cell, its column, and the root's width
+		auto add_root = [&](Cell *root) { todo.push_back({root, 0, GetSize(root->getPort(ID::Y))}); };
+		for (auto &[cell, children] : children_of)
+			if (!has_parent.count(cell))
+				add_root(cell);
+		while (!todo.empty()) {
+			auto [consumer, column, root_width] = todo.back();
+			todo.pop_back();
+			auto it = children_of.find(consumer);
+			if (it == children_of.end())
+				continue;
+			for (auto link : it->second) {
+				SigSpec sig = live_bits(link);
+				IdString port;
+				int offset = link_offset(sig, consumer, port), width = GetSize(sig);
+				if (column + offset + width < root_width && !link_exact(link, consumer, port, offset, width)) {
+					parent_of.erase(link);
+					link_off.erase(link);
+					add_root(link);
+				} else {
+					todo.push_back({link, column + offset, root_width});
+				}
+			}
+		}
 	}
 
 	dict<Cell *, Cell *> find_parents(const pool<Cell *> &candidates, dict<Cell *, int> &link_off)
@@ -928,6 +962,7 @@ struct ArithTreeWorker {
 				link_off[cell] = offset;
 			}
 		}
+		drop_lossy_links(parent_of, link_off);
 		return parent_of;
 	}
 
@@ -960,12 +995,15 @@ struct ArithTreeWorker {
 		return chain;
 	}
 
-	pool<SigBit> internal_bits(const pool<Cell *> &chain)
+	// The results linked within a chain. Not the root's: a cell that reads it, shifted, takes it as
+	// an operand.
+	pool<SigBit> internal_bits(const pool<Cell *> &chain, Cell *root)
 	{
 		pool<SigBit> bits;
 		for (auto cell : chain)
-			for (auto bit : sigmap(cell->getPort(ID::Y)))
-				bits.insert(bit);
+			if (cell != root)
+				for (auto bit : sigmap(cell->getPort(ID::Y)))
+					bits.insert(bit);
 		return bits;
 	}
 
@@ -1126,7 +1164,7 @@ struct ArithTreeWorker {
 						    const dict<Cell *, int> &link_off, std::vector<int> &neg_offsets,
 						    pool<Cell *> &chain_fused)
 	{
-		pool<SigBit> chain_bits = internal_bits(chain);
+		pool<SigBit> chain_bits = internal_bits(chain, root);
 		int width = GetSize(root->getPort(ID::Y));
 		// -fma-chains: unsigned product bits the chain reads, by product; the operands
 		// holding them, split once it is known which products fuse; and how often each
