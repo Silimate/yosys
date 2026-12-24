@@ -46,6 +46,7 @@ public:
 	bool mode_gates, mode_keep, mode_nosva, mode_sva_continue, mode_names, mode_verific;
 	bool mode_autocover, mode_fullinit;
 	bool mode_blackbox_prims = false; // SILIMATE: VerificImportOptions::blackbox_prims
+	bool mode_connect_undriven = false; // SILIMATE: VerificImportOptions::connect_undriven
 
 	dict<RTLIL::IdString, int> uniquify_cache;
 

@@ -165,6 +165,21 @@ TEST_F(VerificImportTest, BlackboxPrimsKeepSwitchPrimitives)
 	EXPECT_EQ(ands, 1);
 }
 
+TEST_F(VerificImportTest, ConnectUndrivenKeepsAnUndrivenOutputsNet)
+{
+	auto connected = [&](bool connect_undriven) {
+		Design design;
+		analyze(design, "module sub #(parameter W = 1) (input [W-1:0] a, output [W-1:0] y); endmodule\n"
+				"module top(input [1:0] a, output [1:0] y); sub #(2) u(a, y); endmodule\n");
+		verific_import(&design, {}, "top", {.connect_undriven = connect_undriven});
+		Module *top = design.module(RTLIL::escape_id("top"));
+		return top->cell(RTLIL::escape_id("u"))->getPort(design.twines().find("\\y")) ==
+		       SigSpec(top->wire(RTLIL::escape_id("y")));
+	};
+	EXPECT_TRUE(connected(true));
+	EXPECT_FALSE(connected(false));
+}
+
 TEST_F(VerificImportTest, RouteAllRefsDrivesEveryInstance)
 {
 	Design design;
