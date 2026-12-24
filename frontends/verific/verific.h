@@ -62,6 +62,11 @@ struct VerificImportOptions {
 	// $cover cell marked unsupported_sva, as the verific pass's -sva-continue-on-err does, instead
 	// of failing the module
 	bool sva_continue = false;
+	// connect an instance's output to its net even if nothing drives it in the instance's module,
+	// as a caller that elaborates modules without their bodies needs. It applies to every module, so
+	// that caller's import connects as one with the bodies does, though a modport output its module
+	// leaves undriven then counts as a driver of the interface's net.
+	bool connect_undriven = false;
 };
 
 // SILIMATE: an importer error under VerificImportOptions::throw_errors. The module it interrupted is
