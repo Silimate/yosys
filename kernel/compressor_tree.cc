@@ -315,6 +315,37 @@ std::pair<SigSpec, SigSpec> reduce_scheduled(Module *module, std::vector<DepthSi
 	return {operands[0].sig, operands[1].sig};
 }
 
+// SILIMATE: see compressor_tree.h
+std::pair<SigSpec, SigSpec> reduce_columns(Module *module, const std::vector<DepthSig> &operands, int width, IdString cell_name)
+{
+	std::vector<std::vector<DepthSig>> columns(width + 1);
+	for (auto &op : operands)
+		for (int i = 0; i < width; i++)
+			if (op.sig[i] != State::S0)
+				columns[i].push_back({op.sig[i], op.depth});
+
+	SigSpec row_a, row_b;
+	for (int i = 0; i < width; i++) {
+		auto &column = columns[i];
+		// Bit 0 keeps one signal, so the second row is a carry vector
+		int keep = i ? 2 : 1;
+		while (GetSize(column) > keep) {
+			std::stable_sort(column.begin(), column.end(), [](const DepthSig &a, const DepthSig &b) { return a.depth < b.depth; });
+			// An odd column starts with a half adder, or its last full adder would wait for its latest signal
+			bool full = (GetSize(column) - keep) % 2 == 0;
+			auto [sum, carry] = emit_fa(module, column[0].sig, column[1].sig, full ? column[2].sig : State::S0, cell_name, full ? "fa" : "ha");
+			int depth = full ? fa_out_depth(column[0].depth, column[1].depth, column[2].depth) : column[1].depth + 1;
+			column.erase(column.begin(), column.begin() + (full ? 3 : 2));
+			column.push_back({sum, depth});
+			columns[i + 1].push_back({carry, depth});
+		}
+		column.resize(2, {State::S0, 0});
+		row_a.append(column[0].sig);
+		row_b.append(column[1].sig);
+	}
+	return {row_a, row_b};
+}
+
 void emit_kogge_stone(Module *module, SigSpec a, SigSpec b, SigSpec y, IdString cell_name)
 {
 	int width = GetSize(y);

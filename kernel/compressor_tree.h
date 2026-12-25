@@ -131,6 +131,9 @@ std::vector<DepthSig> generate_partial_products(Module *module, SigSpec a, SigSp
  */
 std::pair<SigSpec, SigSpec> reduce_scheduled(Module *module, std::vector<DepthSig> operands, int width, Strategy strategy, IdString cell_name, int *out_compressor_count = nullptr, int *out_final_depth = nullptr, bool cell_fa = false);
 
+// SILIMATE: reduce_scheduled() by bit column: fewer adders for operands that are partly 0. Each must be width bits.
+std::pair<SigSpec, SigSpec> reduce_columns(Module *module, const std::vector<DepthSig> &operands, int width, IdString cell_name);
+
 /**
  * emit_kogge_stone() - Emit a Kogge-Stone parallel-prefix adder
  * @module: The Yosys module to which the gates will be added

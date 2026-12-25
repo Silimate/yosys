@@ -81,3 +81,15 @@ EOF
 booth
 select -assert-none t:$mul
 select -assert-max 700 t:$_XOR_
+
+# SILIMATE: adding by column takes at most one half adder per column
+design -reset
+read_verilog <<EOF
+module top(input [31:0] a, b, output [63:0] y);
+assign y = a * b;
+endmodule
+EOF
+booth
+techmap
+opt
+select -assert-max 1700 t:$_XOR_
