@@ -31,6 +31,21 @@ opt_clean
 equiv_opt -assert arith_tree -bit-offsets -signed-links
 design -reset
 
+# q sign-extends t to its own top only, and y reads that as unsigned
+read_verilog <<EOT
+module wrapped_sign(input [1:0] a, b, c, input [7:0] d, output [7:0] y);
+	wire [3:0] t = a - b;
+	wire [4:0] q = t + (c << 5);
+	assign y = q[3:0] + d;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links
+design -reset
+
 # p reads q shifted, so each bit depends on lower ones only and q is an operand of its own tree.
 # The words do loop, so compare the gates.
 read_verilog <<EOT

@@ -260,7 +260,7 @@ struct ArithTreeWorker {
 	pool<Cell *> alu;
 	pool<Cell *> macc;
 	pool<Cell *> sext_linked;
-	// Links that may drop a carry, and the consumer column it falls at
+	// Links that may drop a carry or sign, and the consumer column it falls at
 	dict<Cell *, int> lossy;
 	pool<Cell *> fused;
 	// SILIMATE: final adders built under -final prefix-cmos, and those kept as an AND/OR
@@ -906,11 +906,12 @@ struct ArithTreeWorker {
 		// narrow link means something different from the full-width sum that replaces it.
 		// -signed-links: a signed port the link tops sign-extends it instead, which the
 		// sum replacing it matches when the link's bits hold that sum exactly as signed.
-		int port_width = GetSize(consumer->getPort(port)), top = offset + GetSize(sig);
+		// MSB copies in an unsigned port only extend the link up to that port's top.
+		int port_width = GetSize(consumer->getPort(port)), top = sext ? port_width : offset + GetSize(sig);
 		bool reads_signed = consumer->getParam(port == ID::A ? ID::A_SIGNED : ID::B_SIGNED).as_bool();
 		bool exact = !reads_signed && !link_may_overflow(cell);
 		if (sext)
-			exact = true;
+			exact = reads_signed;
 		else if (opt.signed_links && reads_signed)
 			exact = top == port_width && link_exact_signed(cell, GetSize(sig));
 		if (!exact) {
