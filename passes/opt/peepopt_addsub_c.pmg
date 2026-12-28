@@ -63,13 +63,12 @@ code
 			const_value = b_const_int - c_const_int;
 		else
 			const_value = b_const_int + c_const_int;
-	const_value.compress(b_const_signed);  // the folded cell keeps addsub1's signedness
+	// The folded cell keeps addsub1's signedness
+	const_value.compress(b_const_signed);
 
-	// A wider addsub2 sees where addsub1 wraps, so addsub1 must hold its exact result
+	// A wider addsub2 must read back addsub1's exact result, which can be negative after any $sub
 	if (GetSize(addsub2_y) > GetSize(addsub1_y)) {
-		if (b_const_signed != c_const_signed)
-			reject;
-		if (addsub1->type == $sub && !b_const_signed)
+		if (c_const_signed != (b_const_signed || addsub1->type == $sub))
 			reject;
 		if (GetSize(addsub1_y) <= max(GetSize(a), GetSize(b_const)))
 			reject;
