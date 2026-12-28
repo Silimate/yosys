@@ -2108,3 +2108,47 @@ sat -verify -prove x 2'b00
 
 design -reset
 log -pop
+
+# Test 51
+log -header "A chain whose cells differ in signedness is left as it is"
+log -push
+design -reset
+read_verilog <<EOF
+module top (
+  input  wire signed [7:0] a, b, c, d,
+  input  wire        [7:0] e, f, g, h,
+  output wire        [8:0] v, x,
+  output wire        [9:0] w,
+  output wire       [10:0] y
+);
+  // Signed sums read unsigned
+  wire signed [8:0] ab = a + b;
+  wire signed [8:0] cd = c + d;
+  assign v = $unsigned(ab) + $unsigned(cd);
+  // Unsigned sums read signed
+  wire [8:0] ef = e + f;
+  wire [8:0] gh = g + h;
+  assign w = $signed(ef) + $signed(gh);
+  // Every source and the head unsigned, but not the sum between them
+  wire [8:0] eg = e + g;
+  wire [8:0] fh = f + h;
+  wire [9:0] m = $signed(eg) + $signed(fh);
+  assign y = m + {2'b0, e};
+  // Signed logic read unsigned
+  wire signed [8:0] ac = a ^ c;
+  wire signed [8:0] bd = b ^ d;
+  assign x = $unsigned(ac) ^ $unsigned(bd);
+endmodule
+EOF
+# Narrows the signed adds to the sums they read, which links them
+wreduce t:$add
+check -assert
+
+equiv_opt -assert opt_balance_tree
+design -load postopt
+select t:$add -assert-count 10
+select t:$xor -assert-count 3
+select c:*tree* -assert-none
+
+design -reset
+log -pop
