@@ -472,6 +472,27 @@ select -assert-count 2 t:$sub
 design -reset
 log -pop
 
+log -header "Transform even when addsub1 has a second fanout case 5: middle of a chain"
+log -push
+read_verilog <<EOT
+module top(
+	input [7:0] a,
+	output [7:0] y,
+	output [7:0] z
+);
+	wire [7:0] sum;
+	assign sum = a + 8'd1;
+	assign z = sum + 8'd2;
+	assign y = z + 8'd3;
+endmodule
+EOT
+equiv_opt -assert peepopt
+design -load postopt
+select -assert-count 3 t:$add
+select -assert-count 0 t:$sub
+design -reset
+log -pop
+
 
 
 # =============================================================================

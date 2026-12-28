@@ -86,6 +86,8 @@ code
 		cell = module->addCell(NEW_ID2_SUFFIX("asconst"), addsub1->type);
 		cell->attributes = addsub1->attributes;
 		cell->parameters = addsub1->parameters;
+		// Count the new cell as a user of a, or a later match could take a's driver away
+		add_siguser(a, cell);
 	}
 	cell->setPort(\A, a);
 	cell->setPort(\B, const_value);
