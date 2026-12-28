@@ -36,7 +36,7 @@ match neg
 	// Select neg of form -(a-b)
 	select neg->type == $neg
 
-	index <SigSpec> PeepoptMuldivC::remove_bottom_padding(port(neg, \A)) === sub_y
+	index <SigSpec> port(neg, \A) === sub_y
 endmatch
 
 code
@@ -46,6 +46,10 @@ code
 
 	bool a_signed = neg->getParam(ID::A_SIGNED).as_bool();
 	if (!a_signed)
+		reject;
+
+	// A wider neg must read back sub's exact result
+	if (GetSize(neg_y) > GetSize(sub_y) && GetSize(sub_y) <= max(GetSize(a), GetSize(b)))
 		reject;
 
 	// Rewire to only keep sub
