@@ -1435,6 +1435,8 @@ void RunAbcState::run(ConcurrentStack<AbcProcess> &)
 	bool write_failed = ferror(f);
 	if (fclose(f) != 0 || write_failed) {
 		logs.log_error("Writing %s failed: %s\n", buffer, strerror(errno));
+		if (config.cleanup)
+			remove(buffer.c_str()); // what was written keeps the disk full
 		return;
 	}
 

@@ -6,6 +6,10 @@
 trap '' XFSZ
 ulimit -f 16
 
-echo 'module top(input [7:0] a, b, output [15:0] y); assign y = a * b; endmodule' |
+error=$(echo 'module top(input [7:0] a, b, output [15:0] y); assign y = a * b; endmodule' |
 	${YOSYS} -f verilog - -p 'hierarchy -top top; techmap; abc -g AND' 2>&1 |
-	grep '^ERROR: Writing .*/input.blif failed: '
+	grep '^ERROR: Writing .*/input.blif failed: ') || exit 1
+
+# What was written of the netlist is removed, or it would keep the disk full
+netlist=${error#ERROR: Writing }
+test ! -e "${netlist% failed: *}"
