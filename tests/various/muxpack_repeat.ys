@@ -1,0 +1,20 @@
+# Two lines of one $pmux must never be up at once. Its SAT model hides that, so it is mapped to gates first.
+read_verilog <<EOT
+module top(input [2:0] s, input [6:0] d, output y, z);
+	// 2 comes again further down
+	wire y0 = |{s == 2, s == 4, s == 7} ? d[1] : d[0];
+	wire y1 = s == 1 ? d[2] : y0;
+	assign y = |{s == 0, s == 2, s == 5} ? d[3] : y1;
+
+	// comes in through B
+	wire z0 = s == 2 ? d[5] : d[4];
+	assign z = s == 4 ? z0 : d[6];
+endmodule
+EOT
+proc
+opt_clean
+copy top gold
+muxpack top
+techmap top/t:$pmux
+miter -equiv -flatten -make_assert gold top miter
+sat -verify -prove-asserts miter
