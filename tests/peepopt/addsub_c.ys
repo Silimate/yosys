@@ -535,6 +535,69 @@ select t:$sub -assert-count 0
 design -reset
 log -pop
 
+log -header "Overflow test: not transformed, first sum wraps before a wider second sum"
+log -push
+design -reset
+read_verilog <<EOF
+module top (
+  input wire  [3:0] a,
+  output wire  [6:0] y
+);
+  wire [3:0] temp;
+  assign temp = a + 4'd1;  // 15 + 1 wraps to 0
+  assign y = temp + 7'd101;
+endmodule
+EOF
+check -assert
+equiv_opt -assert peepopt
+design -load postopt
+select t:$add -assert-count 2
+select t:$sub -assert-count 0
+design -reset
+log -pop
+
+log -header "Overflow test: not transformed, unsigned borrow before a wider second sum"
+log -push
+design -reset
+read_verilog <<EOF
+module top (
+  input wire  [3:0] a,
+  output wire  [6:0] y
+);
+  wire [4:0] temp;
+  assign temp = a - 4'd1;  // 0 - 1 wraps to 31
+  assign y = temp + 7'd3;
+endmodule
+EOF
+check -assert
+equiv_opt -assert peepopt
+design -load postopt
+select t:$add -assert-count 1
+select t:$sub -assert-count 1
+design -reset
+log -pop
+
+log -header "Overflow test: not transformed, carry read as a sign by a wider second sum"
+log -push
+design -reset
+read_verilog <<EOF
+module top (
+  input wire  [3:0] a,
+  output signed [7:0] y
+);
+  wire signed [4:0] temp;
+  assign temp = a + 4'd15;  // 15 + 15 = 30 reads as -2
+  assign y = temp + 8'sd3;
+endmodule
+EOF
+check -assert
+equiv_opt -assert peepopt
+design -load postopt
+select t:$add -assert-count 2
+select t:$sub -assert-count 0
+design -reset
+log -pop
+
 log -header "Large constant test: 32-bit constants"
 log -push
 design -reset
@@ -550,6 +613,27 @@ check -assert
 equiv_opt -assert peepopt
 design -load postopt
 select t:$add -assert-count 1
+select t:$sub -assert-count 0
+design -reset
+log -pop
+
+log -header "Large constant test: not transformed, folded constant needs more than 32 bits"
+log -push
+design -reset
+read_verilog <<EOF
+module top (
+  input wire  [29:0] a,
+  output wire  [33:0] y
+);
+  wire [31:0] temp;
+  assign temp = a + 31'd2000000000;
+  assign y = temp + 32'd4000000000;
+endmodule
+EOF
+check -assert
+equiv_opt -assert peepopt
+design -load postopt
+select t:$add -assert-count 2
 select t:$sub -assert-count 0
 design -reset
 log -pop
@@ -590,6 +674,27 @@ module top (
   wire [15:0] temp;
   assign temp = a + 8'd10;
   assign y = temp + 16'd5;
+endmodule
+EOF
+check -assert
+equiv_opt -assert peepopt
+design -load postopt
+select t:$add -assert-count 1
+select t:$sub -assert-count 0
+design -reset
+log -pop
+
+log -header "Mixed signedness: unsigned then signed constant, negative folded constant"
+log -push
+design -reset
+read_verilog <<EOF
+module top (
+  input wire  [7:0] a,
+  output signed [7:0] y
+);
+  wire signed [7:0] temp;
+  assign temp = a + 8'd1;
+  assign y = temp - 8'sd3;  // 1 - 3 = -2
 endmodule
 EOF
 check -assert
