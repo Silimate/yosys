@@ -325,7 +325,6 @@ struct RunAbcState {
 	std::string per_run_tempdir_name;
 	std::vector<gate_t> signal_list;
 	bool did_run = false;
-	bool err = false;
 	DeferredLogs logs;
 	dict<int, std::string> pi_map, po_map;
 	std::string abc_script;
@@ -1316,8 +1315,7 @@ void RunAbcState::run(ConcurrentStack<AbcProcess> &)
 	std::string buffer = stringf("%s/input.blif", per_run_tempdir_name);
 	FILE *f = fopen(buffer.c_str(), "wt");
 	if (f == nullptr) {
-		logs.log("Opening %s for writing failed: %s\n", buffer, strerror(errno));
-		err = true;
+		logs.log_error("Opening %s for writing failed: %s\n", buffer, strerror(errno));
 		return;
 	}
 
@@ -1432,7 +1430,13 @@ void RunAbcState::run(ConcurrentStack<AbcProcess> &)
 	}
 
 	fprintf(f, ".end\n");
-	fclose(f);
+	// SILIMATE: ABC maps a netlist that a full disk cut short as if it were whole.
+	// fclose does not report an earlier write that failed, so ask ferror first.
+	bool write_failed = ferror(f);
+	if (fclose(f) != 0 || write_failed) {
+		logs.log_error("Writing %s failed: %s\n", buffer, strerror(errno));
+		return;
+	}
 
 	logs.log("Extracted %d gates and %d wires to a netlist network with %d inputs and %d outputs.\n",
 			count_gates, GetSize(signal_list), count_input, count_output);
