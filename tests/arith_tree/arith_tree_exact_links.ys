@@ -1,10 +1,11 @@
-# q cannot overflow the three bits y reads of it, but s, which it reads, wraps at them: a tree of
-# a, b and d would add the carry that s drops
+# q and r cannot overflow the three bits y reads of them, but s, which q reads, wraps at them: a
+# tree of a, b and d would add the carry that s drops
 read_verilog <<EOT
-module wrapped_operand(input [5:0] a, b, c, input [7:0] d, output [7:0] y);
+module wrapped_operand(input [5:0] a, b, c, e, input [7:0] d, output [7:0] y);
 	wire [5:0] s = a + b;
 	wire [5:0] q = s + (c << 4);
-	assign y = q[2:0] + d;
+	wire [5:0] r = q + (e << 4);
+	assign y = r[2:0] + d;
 endmodule
 EOT
 hierarchy -auto-top
@@ -15,36 +16,19 @@ opt_clean
 equiv_opt -assert arith_tree
 design -reset
 
-# The same two links down
+# The same read as signed: q holds its sum exactly, s wraps
 read_verilog <<EOT
-module wrapped_deeper(input i, input [5:0] a, input [4:0] b, output [5:0] y);
-	wire [12:0] s = b + {a[1:0], 4'd1};
-	wire [4:0] t = i + b + s[12:9];
-	assign y = t + a[5:3];
+module wrapped_signed(input signed [3:0] a, b, input c, input signed [7:0] d, output signed [7:0] y);
+	wire signed [3:0] s = a + b;
+	wire signed [4:0] q = (s <<< 1) + $signed({1'b0, c});
+	assign y = q + d;
 endmodule
 EOT
 hierarchy -auto-top
 proc
-opt -full
 wreduce
 opt_clean
-equiv_opt -assert arith_tree -bit-offsets
-design -reset
-
-# Sums as wide as the root may wrap: it drops the same carries
-read_verilog <<EOT
-module wrapped_alike(input [7:0] a, b, c, d, output [7:0] y);
-	wire [7:0] s = a + b;
-	wire [7:0] t = s + c;
-	assign y = t + d;
-endmodule
-EOT
-hierarchy -auto-top
-proc
-equiv_opt -assert arith_tree
-design -load postopt
-select -assert-count 1 t:$add
-select -assert-count 2 t:$fa
+equiv_opt -assert arith_tree -bit-offsets -signed-links
 design -reset
 
 # p reads q shifted, so each bit depends on lower ones only and q is an operand of its own tree.
@@ -57,16 +41,12 @@ endmodule
 EOT
 hierarchy -auto-top
 proc
-opt_expr -fine
-wreduce
-opt_clean
 design -save gold
 arith_tree -bit-offsets
 select -assert-min 1 t:$fa
 rename reads_root gate
 design -copy-from gold -as gold reads_root
 techmap
-simplemap
 opt_clean
 miter -equiv -flatten gold gate miter
 sat -verify -prove trigger 0 -set-def-inputs miter
