@@ -75,21 +75,9 @@ code
 			reject;
 	}
 
-	// Integer values should be lesser than 32 bits
+	// The result should not be wider than 32 bits
 	// This is because we are using C++ types, and int is 32 bits
 	// FIXME: use long long or BigInteger to make pass work with >32 bits
-	if (addsub1->getParam(ID::A_WIDTH).as_int() > 32)
-		reject;
-	if (addsub1->getParam(ID::B_WIDTH).as_int() > 32)
-		reject;
-	if (addsub2->getParam(ID::A_WIDTH).as_int() > 32)
-		reject;
-	if (addsub2->getParam(ID::B_WIDTH).as_int() > 32)
-		reject;
-	if (GetSize(b_const) > 32)
-		reject;
-	if (GetSize(c_const) > 32)
-		reject;
 	if (GetSize(addsub2_y) > 32)
 		reject;
 
