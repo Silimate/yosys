@@ -1,0 +1,60 @@
+# each sum wraps at its own width, so b must be added to the wrapped value
+read_verilog <<EOT
+module neg(input signed [3:0] a, input signed [7:0] b, output signed [7:0] y);
+	wire signed [3:0] s = -a;
+	assign y = s + b;
+endmodule
+EOT
+prep -top neg
+equiv_opt -assert alumacc
+design -reset
+
+read_verilog <<EOT
+module neg_sub(input signed [3:0] a, c, input signed [7:0] b, output signed [7:0] y);
+	wire signed [4:0] s = -a - c;
+	assign y = s + b;
+endmodule
+EOT
+prep -top neg_sub
+equiv_opt -assert alumacc
+design -reset
+
+read_verilog <<EOT
+module signed_sum(input signed [3:0] a, c, input signed d, input signed [7:0] b, output signed [7:0] y);
+	wire signed [4:0] s = a + c + d;
+	assign y = s + b;
+endmodule
+EOT
+prep -top signed_sum
+equiv_opt -assert alumacc
+design -reset
+
+read_verilog <<EOT
+module wide_sum(input [20:0] a, c, input d, e, input [23:0] b, output [23:0] y);
+	wire [21:0] s = a + c + d + e;
+	assign y = s + b;
+endmodule
+EOT
+prep -top wide_sum
+equiv_opt -assert alumacc
+design -reset
+
+# these sums fit, so each still merges into the add that reads it
+read_verilog <<EOT
+module fits(input signed [3:0] a, c, input [20:0] d, e, input f, input signed [9:0] b, input [23:0] g,
+		output signed [9:0] y0, y1, y2, output [23:0] y3);
+	wire signed [4:0] s0 = -a;
+	wire signed [4:0] s1 = a + c;
+	wire signed [7:0] s2 = -(a * c);
+	wire [21:0] s3 = d + e + f;
+	assign y0 = s0 + b;
+	assign y1 = s1 + b;
+	assign y2 = s2 + b;
+	assign y3 = s3 + g;
+endmodule
+EOT
+prep -top fits
+equiv_opt -assert alumacc
+design -load postopt
+select -assert-count 1 t:$alu
+select -assert-count 3 t:$macc_v2
