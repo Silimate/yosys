@@ -146,3 +146,80 @@ select -assert-any t:$neg
 select -assert-any t:$sub
 design -reset
 log -pop
+
+log -header "Test positive case, negation wider than an exact difference or no wider than a wrapping one"
+log -push
+design -reset
+read_verilog <<EOF
+module equation_example (
+  input signed [7:0] a,
+  input signed [7:0] b,
+  output signed [11:0] result_a,
+  output signed [7:0] result_b
+);
+  wire signed [8:0] difference_a;
+  wire signed [7:0] difference_b;
+  assign difference_a = a - b;
+  assign difference_b = a - b;
+  assign result_a = -difference_a;
+  assign result_b = -difference_b;
+endmodule
+EOF
+check -assert
+opt_clean
+wreduce
+equiv_opt -assert -post peepopt
+select -assert-none t:$neg
+select -assert-any t:$sub
+design -reset
+log -pop
+
+log -header "Test negative case, negation wider than a difference that wraps"
+log -push
+design -reset
+read_verilog <<EOF
+module equation_example (
+  input signed [7:0] a,
+  input signed [1:0] b,
+  output signed [8:0] result_a,
+  output signed [8:0] result_b
+);
+  wire signed [7:0] difference_a;
+  wire signed [7:0] difference_b;
+  assign difference_a = a - b;  // 127 - (-2) = 129 wraps to -127
+  assign difference_b = b - a;  // 1 - (-128) = 129 wraps to -127
+  assign result_a = -difference_a;
+  assign result_b = -difference_b;
+endmodule
+EOF
+check -assert
+opt_clean
+wreduce
+equiv_opt -assert -post peepopt
+select -assert-count 2 t:$neg
+select -assert-count 2 t:$sub
+design -reset
+log -pop
+
+log -header "Test negative case, difference is shifted before the negation"
+log -push
+design -reset
+read_verilog <<EOF
+module equation_example (
+  input signed [7:0] a,
+  input signed [7:0] b,
+  output signed [10:0] result
+);
+  wire signed [8:0] difference;
+  wire signed [10:0] shifted;
+  assign difference = a - b;
+  assign shifted = {difference, 2'b00};
+  assign result = -shifted;
+endmodule
+EOF
+check -assert
+equiv_opt -assert -post peepopt
+select -assert-any t:$neg
+select -assert-any t:$sub
+design -reset
+log -pop

@@ -63,22 +63,21 @@ code
 			const_value = b_const_int - c_const_int;
 		else
 			const_value = b_const_int + c_const_int;
-	const_value.compress(b_const_signed | c_const_signed);
+	// The folded cell keeps addsub1's signedness
+	const_value.compress(b_const_signed);
 
-	// Integer values should be lesser than 32 bits
+	// A wider addsub2 must read back addsub1's exact result, which can be negative after any $sub
+	if (GetSize(addsub2_y) > GetSize(addsub1_y)) {
+		if (c_const_signed != (b_const_signed || addsub1->type == $sub))
+			reject;
+		if (GetSize(addsub1_y) <= max(GetSize(a), GetSize(b_const)))
+			reject;
+	}
+
+	// The result should not be wider than 32 bits
 	// This is because we are using C++ types, and int is 32 bits
 	// FIXME: use long long or BigInteger to make pass work with >32 bits
-	if (addsub1->getParam(ID::A_WIDTH).as_int() > 32)
-		reject;
-	if (addsub1->getParam(ID::B_WIDTH).as_int() > 32)
-		reject;
-	if (addsub2->getParam(ID::A_WIDTH).as_int() > 32)
-		reject;
-	if (addsub2->getParam(ID::B_WIDTH).as_int() > 32)
-		reject;
-	if (GetSize(b_const) > 32)
-		reject;
-	if (GetSize(c_const) > 32)
+	if (GetSize(addsub2_y) > 32)
 		reject;
 
 	// Reuse/create new cell to drive the folded expression
@@ -86,6 +85,8 @@ code
 		cell = module->addCell(NEW_ID2_SUFFIX("asconst"), addsub1->type);
 		cell->attributes = addsub1->attributes;
 		cell->parameters = addsub1->parameters;
+		// Count the new cell as a user of a, or a later match could take a's driver away
+		add_siguser(a, cell);
 	}
 	cell->setPort(\A, a);
 	cell->setPort(\B, const_value);
