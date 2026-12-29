@@ -260,6 +260,8 @@ struct ArithTreeWorker {
 	pool<Cell *> alu;
 	pool<Cell *> macc;
 	pool<Cell *> sext_linked;
+	// Links that may drop a carry or sign, and the consumer column it falls at
+	dict<Cell *, int> lossy;
 	pool<Cell *> fused;
 	// SILIMATE: final adders built under -final prefix-cmos, and those kept as an AND/OR
 	// prefix network because a late product reaches them past the tree
@@ -897,22 +899,25 @@ struct ArithTreeWorker {
 			sext_linked.insert(cell);
 		}
 
-		// A link whose field stops below its consumer's MSB discards a carry the wider
-		// consumer would otherwise see, since (x % 2**link) % 2**parent == x % 2**parent
-		// only when parent <= offset + link. Flatten it anyway when the link cannot
+		// A link whose field stops below its root's MSB discards a carry the wider
+		// root would otherwise see, since (x % 2**link) % 2**root == x % 2**root
+		// only when root <= offset + link. Flatten it anyway when the link cannot
 		// reach that carry, but only if the consumer zero-extends it: a sign-extended
 		// narrow link means something different from the full-width sum that replaces it.
 		// -signed-links: a signed port the link tops sign-extends it instead, which the
 		// sum replacing it matches when the link's bits hold that sum exactly as signed.
-		if (!sext && offset + GetSize(sig) < GetSize(consumer->getPort(ID::Y))) {
-			bool consumer_extends_unsigned = !consumer->getParam(ID::A_SIGNED).as_bool() &&
-			                                 !consumer->getParam(ID::B_SIGNED).as_bool();
-			bool reads_signed = consumer->getParam(port == ID::A ? ID::A_SIGNED : ID::B_SIGNED).as_bool();
-			if (opt.signed_links && reads_signed) {
-				if (offset + GetSize(sig) != GetSize(consumer->getPort(port)) || !link_exact_signed(cell, GetSize(sig)))
-					return nullptr;
-			} else if (!consumer_extends_unsigned || link_may_overflow(cell))
+		// MSB copies in an unsigned port only extend the link up to that port's top.
+		int port_width = GetSize(consumer->getPort(port)), top = sext ? port_width : offset + GetSize(sig);
+		bool reads_signed = consumer->getParam(port == ID::A ? ID::A_SIGNED : ID::B_SIGNED).as_bool();
+		bool exact = !reads_signed && !link_may_overflow(cell);
+		if (sext)
+			exact = reads_signed;
+		else if (opt.signed_links && reads_signed)
+			exact = top == port_width && link_exact_signed(cell, GetSize(sig));
+		if (!exact) {
+			if (top < GetSize(consumer->getPort(ID::Y)))
 				return nullptr;
+			lossy[cell] = top;
 		}
 		return consumer;
 	}
@@ -942,20 +947,29 @@ struct ArithTreeWorker {
 		return {children_of, has_parent};
 	}
 
-	pool<Cell *> collect_chain(Cell *root, const dict<Cell *, pool<Cell *>> &children_of)
+	// The root can be wider than a link's consumer, so a lossy link whose field stops below
+	// the root's MSB is cut off here, to root a chain of its own
+	pool<Cell *> collect_chain(Cell *root, dict<Cell *, pool<Cell *>> &children_of, const dict<Cell *, int> &link_off,
+				   std::vector<Cell *> &roots)
 	{
 		pool<Cell *> chain;
-		std::queue<Cell *> q;
-		q.push(root);
+		std::queue<std::pair<Cell *, int>> q; // each cell and the root's width above its LSB
+		q.push({root, GetSize(root->getPort(ID::Y))});
 		while (!q.empty()) {
-			Cell *cur = q.front();
+			auto [cur, width] = q.front();
 			q.pop();
 			if (!chain.insert(cur).second)
 				continue;
 			auto it = children_of.find(cur);
-			if (it != children_of.end())
-				for (auto child : it->second)
-					q.push(child);
+			if (it == children_of.end())
+				continue;
+			for (auto child : pool<Cell *>(it->second))
+				if (lossy.at(child, width) < width) {
+					it->second.erase(child);
+					roots.push_back(child);
+				} else {
+					q.push({child, width - link_off.at(child)});
+				}
 		}
 		return chain;
 	}
@@ -1127,6 +1141,9 @@ struct ArithTreeWorker {
 						    pool<Cell *> &chain_fused)
 	{
 		pool<SigBit> chain_bits = internal_bits(chain);
+		// A chain cell reading the root's result, shifted, takes it as an operand
+		for (auto bit : sigmap(root->getPort(ID::Y)))
+			chain_bits.erase(bit);
 		int width = GetSize(root->getPort(ID::Y));
 		// -fma-chains: unsigned product bits the chain reads, by product; the operands
 		// holding them, split once it is known which products fuse; and how often each
@@ -1700,7 +1717,7 @@ struct ArithTreeWorker {
 				continue;
 			}
 
-			pool<Cell *> chain = collect_chain(root, children_of);
+			pool<Cell *> chain = collect_chain(root, children_of, link_off, roots);
 			if (chain.size() < 2)
 				continue;
 

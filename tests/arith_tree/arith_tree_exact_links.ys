@@ -1,0 +1,67 @@
+# q and r cannot overflow the three bits y reads of them, but s, which q reads, wraps at them: a
+# tree of a, b and d would add the carry that s drops
+read_verilog <<EOT
+module wrapped_operand(input [5:0] a, b, c, e, input [7:0] d, output [7:0] y);
+	wire [5:0] s = a + b;
+	wire [5:0] q = s + (c << 4);
+	wire [5:0] r = q + (e << 4);
+	assign y = r[2:0] + d;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+opt
+wreduce
+opt_clean
+equiv_opt -assert arith_tree
+design -reset
+
+# The same read as signed: q holds its sum exactly, s wraps
+read_verilog <<EOT
+module wrapped_signed(input signed [3:0] a, b, input c, input signed [7:0] d, output signed [7:0] y);
+	wire signed [3:0] s = a + b;
+	wire signed [4:0] q = (s <<< 1) + $signed({1'b0, c});
+	assign y = q + d;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -signed-links
+design -reset
+
+# q sign-extends t to its own top only, and y reads that as unsigned
+read_verilog <<EOT
+module wrapped_sign(input [1:0] a, b, c, input [7:0] d, output [7:0] y);
+	wire [3:0] t = a - b;
+	wire [4:0] q = t + (c << 5);
+	assign y = q[3:0] + d;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links
+design -reset
+
+# p reads q shifted, so each bit depends on lower ones only and q is an operand of its own tree.
+# The words do loop, so compare the gates.
+read_verilog <<EOT
+module reads_root(input [7:0] a, b, output [7:0] q);
+	wire [7:0] p = (q << 2) + a;
+	assign q = p + b;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+design -save gold
+arith_tree -bit-offsets
+select -assert-min 1 t:$fa
+rename reads_root gate
+design -copy-from gold -as gold reads_root
+techmap
+opt_clean
+miter -equiv -flatten gold gate miter
+sat -verify -prove trigger 0 -set-def-inputs miter
