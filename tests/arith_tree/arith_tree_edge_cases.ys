@@ -514,3 +514,22 @@ design -load postopt
 select -assert-count 1 t:$fa
 select -assert-count 1 t:$fa r:WIDTH=4 %i
 design -reset
+
+# Until proc, nothing shows that the always block reads s, so the module is left alone
+read_verilog <<EOT
+module unconverted_process(
+	input clk,
+	input [7:0] a, b, c,
+	output [7:0] y,
+	output reg [7:0] q
+);
+	wire [7:0] s = a + b;
+	assign y = s + c;
+	always @(posedge clk) q <= s;
+endmodule
+EOT
+hierarchy -auto-top
+arith_tree
+select -assert-none t:$fa
+select -assert-count 2 t:$add
+design -reset

@@ -2023,6 +2023,8 @@ struct ArithTreePass : public Pass {
 
 		int prefix_cmos = 0, prefix_kept = 0;
 		for (auto mod : design->selected_modules()) {
+			if (mod->has_processes_warn())
+				continue;
 			pool<IdString> negs = opt.neg_links ? neg_to_sub(mod) : pool<IdString>();
 			// Rejoining moves the parent's other operand up a column, which only -bit-offsets can chain
 			if (opt.bit_offsets)
