@@ -20,6 +20,7 @@
 #include "kernel/yosys.h"
 #include "kernel/sigtools.h"
 #include "kernel/macc.h"
+#include "libs/bigint/BigIntegerLibrary.hh"
 
 USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
@@ -237,38 +238,27 @@ struct AlumaccWorker
 
 	static bool macc_may_overflow(Macc &macc, int width, bool is_signed)
 	{
-		std::vector<int> port_sizes;
+		// how far the sum can reach above and below zero
+		BigUnsigned above, below, one = 1;
 
 		for (auto &port : macc.terms) {
 			if (port.is_signed != is_signed)
 				return true;
 			if (!port.is_signed && port.do_subtract)
 				return true;
-			if (GetSize(port.in_b))
-				port_sizes.push_back(GetSize(port.in_a) + GetSize(port.in_b));
-			else
-				port_sizes.push_back(GetSize(port.in_a));
+			int size = GetSize(port.in_a) + GetSize(port.in_b);
+			if (size == 0)
+				continue;
+			BigUnsigned reach = (one << (size - is_signed)) - 1;
+			above += reach;
+			below += reach;
+			// signed: one further below zero, or above it if negated (a product never gets that far)
+			if (is_signed)
+				(port.do_subtract && !GetSize(port.in_b) ? above : below) += 1;
 		}
 
-		std::sort(port_sizes.begin(), port_sizes.end());
-
-		int acc_sum = 0, acc_shift = 0;
-		for (int sz : port_sizes) {
-			while ((sz - acc_shift) > 20) {
-				if (acc_sum & 1)
-					acc_sum++;
-				acc_sum = acc_sum >> 1;
-				acc_shift++;
-			}
-			acc_sum += (1 << (sz - acc_shift)) - 1;
-		}
-
-		while (acc_sum) {
-			acc_sum = acc_sum >> 1;
-			acc_shift++;
-		}
-
-		return acc_shift > width;
+		BigUnsigned limit = one << (width - is_signed);
+		return above >= limit || below > limit;
 	}
 
 	void merge_macc()
