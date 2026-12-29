@@ -220,11 +220,9 @@ struct MuxpackWorker
 		SigSpec a_sig = sigmap(cell->getPort(ID::A));
 		if (cell->type == ID($mux)) {
 			SigSpec b_sig = sigmap(cell->getPort(ID::B));
-			if (sig_chain_prev.count(a_sig) + sig_chain_prev.count(b_sig) != 1)
+			// a chain through B would pack !S, which is up whenever the previous select is
+			if (!sig_chain_prev.count(a_sig) || sig_chain_prev.count(b_sig))
 				return true;
-
-			if (!sig_chain_prev.count(a_sig))
-				a_sig = b_sig;
 		}
 		else if (cell->type == ID($pmux)) {
 			if (!sig_chain_prev.count(a_sig))
@@ -281,6 +279,16 @@ struct MuxpackWorker
 		if (GetSize(chain) < 2)
 			return;
 
+		SigSpec b_sig, s_sig;
+		for (auto cell : chain) {
+			b_sig.append(cell->getPort(ID::B));
+			s_sig.append(cell->getPort(ID::S));
+		}
+		// is_start_cell() compares neighbours only, a value can come again further on
+		if (!excl_db.query(sigmap(s_sig)))
+			return;
+		remove_cells.insert(chain.begin() + 1, chain.end());
+
 		int cases = GetSize(chain);
 		Cell *first_cell = chain.front();
 		Cell *last_cell = chain.back();
@@ -292,24 +300,6 @@ struct MuxpackWorker
 		pmux_count += 1;
 
 		first_cell->type = ID($pmux);
-
-		SigSpec b_sig = first_cell->getPort(ID::B);
-		SigSpec s_sig = first_cell->getPort(ID::S);
-
-		for (int i = 1; i < cases; i++) {
-			Cell* prev_cell = chain[i-1];
-			Cell* cursor_cell = chain[i];
-			if (sigmap(prev_cell->getPort(ID::Y)) == sigmap(cursor_cell->getPort(ID::A))) {
-				b_sig.append(cursor_cell->getPort(ID::B));
-				s_sig.append(cursor_cell->getPort(ID::S));
-			} else {
-				log_assert(cursor_cell->type == ID($mux));
-				b_sig.append(cursor_cell->getPort(ID::A));
-				Cell *cell = cursor_cell;
-				s_sig.append(module->LogicNot(NEW_ID2_SUFFIX("not"), cursor_cell->getPort(ID::S), false, cursor_cell->get_src_attribute()));
-			}
-			remove_cells.insert(cursor_cell);
-		}
 
 		first_cell->setPort(ID::B, b_sig);
 		first_cell->setPort(ID::S, s_sig);
