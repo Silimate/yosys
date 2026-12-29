@@ -627,6 +627,9 @@ struct MemoryDffWorker
 		port.clk = ff.sig_clk;
 		port.en = State::S1;
 		port.addr = ff.sig_d;
+		// Unmapping the enable put muxes on the constant low bits of a wide port's address.
+		for (int i = 0; i < port.wide_log2; i++)
+			port.addr[i] = State::S0;
 		port.clk_enable = true;
 		port.clk_polarity = ff.pol_clk;
 		for (int i = 0; i < GetSize(mem.wr_ports); i++)
