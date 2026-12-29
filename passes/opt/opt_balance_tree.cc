@@ -560,28 +560,21 @@ struct OptBalanceTreeWorker {
 				overflow = true;
 		};
 		dict<SigSpec, int> sources;
-		dict<SigSpec, bool> signeds;
-		bool mixed_signs = false;
 		int inner_cells = GetSize(toposort.sorted) - 1;
 		dict<Cell*, int> reach;
 		reach[head_cell] = 1;
 		for (int i = GetSize(toposort.sorted); i-- > 0; )
 		{
 			Cell* x = toposort.sorted[i];
+			// SILIMATE: the tree extends every source as the head does, so each cell has to as well
+			if (x->getParam(ID::A_SIGNED).as_bool() != head_cell->getParam(ID::A_SIGNED).as_bool())
+				return false;
 			for (IdString port: {ID::A, ID::B}) {
 				if (Cell *drv = chain_driver(x, port, cell_type)) {
 					add_paths(reach[drv], reach[x]);
 				} else {
 					auto sig = sigmap(x->getPort(port));
 					add_paths(sources[sig], reach[x]);
-					// SILIMATE: judged on every read, since copies of a source only
-					// merge or cancel when each read extends it alike
-					bool is_signed = x->getParam(port == ID::A ? ID::A_SIGNED : ID::B_SIGNED).as_bool();
-					auto it = signeds.find(sig);
-					if (it == signeds.end())
-						signeds[sig] = is_signed;
-					else if (it->second != is_signed)
-						mixed_signs = true;
 				}
 			}
 		}
@@ -592,12 +585,7 @@ struct OptBalanceTreeWorker {
 		// Create a tree
 		log_debug("  Creating tree for %s with %d sources and %d inner cells...\n", head_cell, GetSize(sources), inner_cells);
 
-		// If not all signed flags are the same, do not balance
-		// SILIMATE: over every source reached, a cancelled one included
-		for (auto &it : signeds)
-			if (it.second != signeds.begin()->second)
-				mixed_signs = true;
-		if (mixed_signs || overflow)
+		if (overflow)
 			return false;
 
 		// Build a vector of all source signals
