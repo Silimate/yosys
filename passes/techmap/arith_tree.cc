@@ -209,17 +209,18 @@ static void rejoin_stripped_lsbs(Module *module, bool signed_links, bool shared_
 			if (shared_links) {
 				SigSpec from_lsb = sigmap(y.extract(0, k + 1));
 				pool<Cell *> sharers = readers[from_lsb[k]];
-				for (auto reader : sharers)
+				for (auto reader : sharers) {
+					if (reader == parent || !reader->type.in(ID($add), ID($sub)))
+						continue;
 					for (auto name : {ID::A, ID::B}) {
-						if (reader == parent || !reader->type.in(ID($add), ID($sub)))
-							continue;
 						SigSpec in = sigmap(reader->getPort(name));
 						for (int i = 0; i + k < GetSize(in); i++)
-							if (in.extract(i, k + 1) == from_lsb)
+							if (in[i] == from_lsb[0] && in.extract(i, k + 1) == from_lsb)
 								in.replace(i, wire);
 						reader->setPort(name, in);
-						index_ports(reader);
 					}
+					index_ports(reader);
+				}
 			}
 			rejoined.insert(child);
 			index(child);
@@ -289,7 +290,7 @@ static void copy_shared_sums(Module *module, int max_reads, pool<IdString> &negs
 		if (auto it = driver.find(bit); it != driver.end())
 			for (auto &port : ports)
 				readers[it->second] += operands[port.first].insert(it->second).second;
-	order.erase(std::remove_if(order.begin(), order.end(), [&](Cell *cell) { return readers.count(cell); }), order.end());
+	std::erase_if(order, [&](Cell *cell) { return readers.count(cell); });
 
 	// A chain only takes whole results, so a sum computes no more bits than are read
 	auto narrow = [&](Cell *cell, int width) {
@@ -319,15 +320,10 @@ static void copy_shared_sums(Module *module, int max_reads, pool<IdString> &negs
 			top--;
 		if (top < GetSize(y))
 			narrow(cell, top);
-		y = y.extract(0, top);
 		pool<Port> ports;
-		bool only_adders = true;
-		for (auto bit : y) {
-			only_adders &= !kept.count(bit);
-			for (auto &port : reads[bit])
-				ports.insert(port);
-		}
-		if (!only_adders || GetSize(ports) < 2 || GetSize(ports) > max_reads)
+		for (auto bit : y)
+			ports.insert(reads[bit].begin(), reads[bit].end());
+		if (!y.extract(kept).empty() || GetSize(ports) < 2 || GetSize(ports) > max_reads)
 			continue;
 		int left = GetSize(ports); // the last one takes over the sum itself
 		for (auto &[reader, name] : ports) {
@@ -338,7 +334,7 @@ static void copy_shared_sums(Module *module, int max_reads, pool<IdString> &negs
 			Cell *copy = cell;
 			if (--left > 0) {
 				copy = module->addCell(module->uniquify(cell->name.str() + "_copy"), cell); // SILIMATE: Improve the naming
-				copy->setPort(ID::Y, module->addWire(module->uniquify(copy->name.str() + "_Y"), top)); // SILIMATE: Improve the naming
+				copy->setPort(ID::Y, module->addWire(module->uniquify(copy->name.str() + "_Y"), width)); // SILIMATE: Improve the naming
 				if (negs.count(cell->name))
 					negs.insert(copy->name);
 				copies++;
