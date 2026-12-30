@@ -261,7 +261,7 @@ static void copy_shared_sums(Module *module, int max_reads, pool<IdString> &negs
 	SigMap sigmap(module);
 	dict<SigBit, pool<Port>> reads;
 	dict<SigBit, Cell *> driver;
-	pool<SigBit> kept; // read by something other than an adder
+	pool<SigBit> kept; // on a port, a kept wire or any cell but an adder
 	std::vector<Cell *> order;
 	for (auto cell : module->cells()) {
 		bool adder = cell->type.in(ID($add), ID($sub));
@@ -269,14 +269,12 @@ static void copy_shared_sums(Module *module, int max_reads, pool<IdString> &negs
 			order.push_back(cell);
 		for (auto &[name, sig] : cell->connections())
 			for (auto bit : sigmap(sig)) {
-				if (!adder) {
-					if (!cell->known() || cell->input(name))
-						kept.insert(bit);
-				} else if (name == ID::Y) {
+				if (!adder)
+					kept.insert(bit);
+				else if (name == ID::Y)
 					driver[bit] = cell;
-				} else {
+				else
 					reads[bit].insert({cell, name});
-				}
 			}
 	}
 	for (auto wire : module->wires())

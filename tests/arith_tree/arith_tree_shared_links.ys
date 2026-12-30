@@ -37,7 +37,8 @@ select -assert-count 1 t:$add
 select -assert-min 2 t:$fa
 design -reset
 
-# A third reader is one too many, and so is anything but an adder
+# A third read is one too many, also by an adder that reads the sum already. So is one by a port, a kept
+# wire or any cell but an adder, even of a few bits or through a port hierarchy has not resolved
 read_verilog <<EOT
 module three_readers(input [15:0] a, b, c, d, e, output [15:0] x, y, z);
 	wire [15:0] s = a + b;
@@ -45,16 +46,45 @@ module three_readers(input [15:0] a, b, c, d, e, output [15:0] x, y, z);
 	assign y = s + d;
 	assign z = s + e;
 endmodule
+module three_reads(input [15:0] a, b, c, output [15:0] y, z);
+	wire [15:0] s = a + b;
+	assign y = (s << 4) + s;
+	assign z = s + c;
+endmodule
 module port_reader(input [15:0] a, b, c, d, output [15:0] s, y, z);
 	assign s = a + b;
 	assign y = s + c;
 	assign z = s + d;
 endmodule
+module kept_wire(input [15:0] a, b, c, d, output [15:0] y, z);
+	(* keep *) wire [15:0] s = a + b;
+	assign y = s + c;
+	assign z = s + d;
+endmodule
+module cell_reader(input [15:0] a, b, c, d, output [15:0] y, z, output x);
+	wire [15:0] s = a + b;
+	assign y = s + c;
+	assign z = s + d;
+	assign x = ^s[3:0];
+endmodule
+module instance_reader(input [15:0] a, b, c, d, output [15:0] y, z);
+	wire [15:0] s = a + b;
+	assign y = s + c;
+	assign z = s + d;
+	no_reader u(s, a);
+endmodule
+module no_reader(input [15:0] a, b);
+	wire [15:0] s = a + b;
+endmodule
 EOT
 proc
 arith_tree -shared-links 2
 select -assert-count 4 three_readers/t:$add
+select -assert-count 3 three_reads/t:$add
 select -assert-count 3 port_reader/t:$add
+select -assert-count 3 kept_wire/t:$add
+select -assert-count 3 cell_reader/t:$add
+select -assert-count 3 instance_reader/t:$add
 select -assert-none t:$fa
 design -reset
 
