@@ -81,3 +81,27 @@ EOF
 booth
 select -assert-none t:$mul
 select -assert-max 700 t:$_XOR_
+
+# SILIMATE: adding by column takes few half adders, and adding the earliest signals first keeps it shallow
+design -reset
+read_verilog <<EOF
+module top(input [31:0] a, b, output [63:0] y);
+assign y = a * b;
+endmodule
+EOF
+booth
+techmap
+opt
+select -assert-max 1700 t:$_XOR_
+logger -expect log "Longest topological path in top \(length=4.\)" 1
+ltp
+logger -check-expected
+
+# SILIMATE: the final adder as one-bit cells
+design -reset
+read_verilog <<EOF
+module top(input [4:0] a, input [5:0] b, output [10:0] y);
+assign y = a * b;
+endmodule
+EOF
+equiv_opt -assert booth -mapped_cpa
