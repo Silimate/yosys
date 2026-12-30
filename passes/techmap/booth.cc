@@ -398,7 +398,7 @@ struct BoothPassWorker {
 		// Build the CPA to do the final accumulation.
 		log_assert(wtree_b[0] == State::S0);
 		if (mapped_cpa)
-			BuildCPA(module, wtree_a, wtree_b, Z);
+			BuildCPA(module, wtree_a, {State::S0, wtree_b.extract_end(1)}, Z); // SILIMATE: It adds bit n - 1 of this operand into bit n
 		else
 			module->addAdd(NEW_ID2_SUFFIX("cpa"), wtree_a, wtree_b, Z); // SILIMATE: Improve the naming
 	}
