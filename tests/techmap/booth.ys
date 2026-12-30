@@ -82,7 +82,7 @@ booth
 select -assert-none t:$mul
 select -assert-max 700 t:$_XOR_
 
-# SILIMATE: adding by column takes at most one half adder per column
+# SILIMATE: adding by column takes few half adders, and adding the earliest signals first keeps it shallow
 design -reset
 read_verilog <<EOF
 module top(input [31:0] a, b, output [63:0] y);
@@ -93,3 +93,6 @@ booth
 techmap
 opt
 select -assert-max 1700 t:$_XOR_
+logger -expect log "Longest topological path in top \(length=4.\)" 1
+ltp
+logger -check-expected

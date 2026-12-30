@@ -367,11 +367,31 @@ struct BoothPassWorker {
 		// Later on yosys will clean up unused constants
 		//  DebugDumpAlignPP(aligned_pp);
 
-		std::vector<CompressorTree::DepthSig> operands;
-		operands.reserve(aligned_pp.size());
-		for (auto &s : aligned_pp)
-			operands.push_back({s, 0});
-		auto [wtree_a, wtree_b] = CompressorTree::reduce_columns(module, operands, z_sz, cell->name); // SILIMATE: Add by column and improve the naming
+		// SILIMATE: Add by bit column, earliest signals first, as each row covers only part of the product
+		std::vector<std::vector<CompressorTree::DepthSig>> columns(z_sz + 1);
+		for (auto &row : aligned_pp)
+			for (int i = 0; i < z_sz; i++)
+				if (row[i] != State::S0)
+					columns[i].push_back({row[i], 0});
+
+		SigSpec wtree_a, wtree_b;
+		for (int i = 0; i < z_sz; i++) {
+			auto &column = columns[i];
+			int keep = i ? 2 : 1; // the final adder takes no carry into bit 0
+			while (GetSize(column) > keep) {
+				std::stable_sort(column.begin(), column.end(), [](auto &a, auto &b) { return a.depth < b.depth; });
+				// If an odd number has to go, start with a half adder, or the last full adder would wait for the latest signal
+				bool full = (GetSize(column) - keep) % 2 == 0;
+				auto [sum, carry] = CompressorTree::emit_compressor_32(module, column[0].sig, column[1].sig, full ? column[2].sig : State::S0, 2, cell->name);
+				int depth = full ? CompressorTree::fa_out_depth(column[0].depth, column[1].depth, column[2].depth) : column[1].depth + 1;
+				column.erase(column.begin(), column.begin() + (full ? 3 : 2));
+				column.push_back({sum, depth});
+				columns[i + 1].push_back({carry[1], depth});
+			}
+			column.resize(2, {State::S0, 0});
+			wtree_a.append(column[0].sig);
+			wtree_b.append(column[1].sig);
+		}
 
 		// Debug code: Dump out the csa trees
 		// DumpCSATrees(debug_csa_trees);
