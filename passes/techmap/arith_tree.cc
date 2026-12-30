@@ -46,6 +46,8 @@ struct ArithTreeOptions {
 	bool sext_const = false;
 	// Take a product by a constant as one row per signed digit of the constant
 	bool const_digits = false;
+	// Chain a sum into every adder that reads it, up to this many reads
+	int shared_links = 1;
 };
 
 // -neg-links: a negation is a difference from zero, which the chain rules already cover
@@ -89,7 +91,7 @@ static void sub_to_neg(Module *module, const pool<IdString> &rewritten)
 }
 
 // Widen each adder back over the low bits opt_expr stripped from it, so the adder feeding it has one reader
-static void rejoin_stripped_lsbs(Module *module, bool signed_links)
+static void rejoin_stripped_lsbs(Module *module, bool signed_links, bool shared_links)
 {
 	SigMap sigmap(module);
 	dict<SigBit, std::pair<Cell *, int>> sum_bit;
@@ -203,6 +205,23 @@ static void rejoin_stripped_lsbs(Module *module, bool signed_links)
 			parent->setPort(other, {parent->getPort(other), SigSpec(State::S0, k)});
 			parent->setPort(ID::Y, {parent->getPort(ID::Y), y.extract(0, k)});
 			parent->fixup_parameters();
+			// -shared-links: an adder reading the child's sum from its LSB to past the split still reads it from the child
+			if (shared_links) {
+				SigSpec from_lsb = sigmap(y.extract(0, k + 1));
+				pool<Cell *> sharers = readers[from_lsb[k]];
+				for (auto reader : sharers) {
+					if (reader == parent || !reader->type.in(ID($add), ID($sub)))
+						continue;
+					for (auto name : {ID::A, ID::B}) {
+						SigSpec in = sigmap(reader->getPort(name));
+						for (int i = 0; i + k < GetSize(in); i++)
+							if (in[i] == from_lsb[0] && in.extract(i, k + 1) == from_lsb)
+								in.replace(i, wire);
+						reader->setPort(name, in);
+					}
+					index_ports(reader);
+				}
+			}
 			rejoined.insert(child);
 			index(child);
 			index(parent);
@@ -233,6 +252,100 @@ static void rejoin_stripped_lsbs(Module *module, bool signed_links)
 		if (try_rejoin(parent))
 			follow(parent);
 	}
+}
+
+// -shared-links: give each adder that reads a sum its own copy of the sum, so that a tree can take
+// the sum's operands in each. One read more than `max_reads` times, or not only by adders, stays as it is.
+static void copy_shared_sums(Module *module, int max_reads, pool<IdString> &negs)
+{
+	typedef std::pair<Cell *, IdString> Port;
+	SigMap sigmap(module);
+	dict<SigBit, pool<Port>> reads;
+	dict<SigBit, Cell *> driver;
+	pool<SigBit> kept; // on a port, a kept wire or any cell but an adder
+	std::vector<Cell *> order;
+	for (auto cell : module->cells()) {
+		bool adder = cell->type.in(ID($add), ID($sub));
+		if (adder)
+			order.push_back(cell);
+		for (auto &[name, sig] : cell->connections())
+			for (auto bit : sigmap(sig)) {
+				if (!adder)
+					kept.insert(bit);
+				else if (name == ID::Y)
+					driver[bit] = cell;
+				else
+					reads[bit].insert({cell, name});
+			}
+	}
+	for (auto wire : module->wires())
+		if (wire->port_output || wire->get_bool_attribute(ID::keep))
+			for (auto bit : sigmap(wire))
+				kept.insert(bit);
+
+	// Readers first, as copying one adds reads of its own operands. Sums in or feeding a loop are never reached.
+	dict<Cell *, pool<Cell *>> operands;
+	dict<Cell *, int> readers;
+	for (auto &[bit, ports] : reads)
+		if (auto it = driver.find(bit); it != driver.end())
+			for (auto &port : ports)
+				readers[it->second] += operands[port.first].insert(it->second).second;
+	std::erase_if(order, [&](Cell *cell) { return readers.count(cell); });
+
+	// A chain only takes whole results, so a sum computes no more bits than are read
+	auto narrow = [&](Cell *cell, int width) {
+		for (auto port : {ID::A, ID::B}) {
+			SigSpec operand = sigmap(cell->getPort(port));
+			for (auto bit : operand)
+				reads[bit].erase({cell, port});
+			operand = operand.extract(0, std::min(width, GetSize(operand)));
+			for (auto bit : operand)
+				reads[bit].insert({cell, port});
+			cell->setPort(port, operand);
+		}
+		cell->setPort(ID::Y, cell->getPort(ID::Y).extract(0, width));
+		cell->fixup_parameters();
+	};
+
+	int copies = 0;
+	for (int i = 0; i < GetSize(order); i++) {
+		Cell *cell = order[i];
+		for (auto operand : operands[cell])
+			if (--readers.at(operand) == 0)
+				order.push_back(operand);
+
+		SigSpec y = sigmap(cell->getPort(ID::Y));
+		int top = GetSize(y);
+		while (top > 1 && !kept.count(y[top - 1]) && reads[y[top - 1]].empty())
+			top--;
+		if (top < GetSize(y))
+			narrow(cell, top);
+		pool<Port> ports;
+		for (auto bit : y)
+			ports.insert(reads[bit].begin(), reads[bit].end());
+		if (!y.extract(kept).empty() || GetSize(ports) < 2 || GetSize(ports) > max_reads)
+			continue;
+		int left = GetSize(ports); // the last one takes over the sum itself
+		for (auto &[reader, name] : ports) {
+			SigSpec in = sigmap(reader->getPort(name));
+			int width = top;
+			while (in.extract(y[width - 1]).empty())
+				width--;
+			Cell *copy = cell;
+			if (--left > 0) {
+				copy = module->addCell(module->uniquify(cell->name.str() + "_copy"), cell); // SILIMATE: Improve the naming
+				copy->setPort(ID::Y, module->addWire(module->uniquify(copy->name.str() + "_Y"), width)); // SILIMATE: Improve the naming
+				if (negs.count(cell->name))
+					negs.insert(copy->name);
+				copies++;
+			}
+			narrow(copy, width);
+			in.replace(y.extract(0, width), copy->getPort(ID::Y));
+			reader->setPort(name, in);
+		}
+	}
+	if (copies)
+		log("Copied sums %d time(s) for the adders that share them in %s.\n", copies, module);
 }
 
 struct ArithTreeWorker {
@@ -288,7 +401,7 @@ struct ArithTreeWorker {
 		// Build traversal data
 		for (auto cell : module->cells()) {
 			for (auto &[name, sig] : cell->connections()) {
-				if (cell->input(name)) {
+				if (cell->port_dir(name) != RTLIL::PD_OUTPUT) {
 					for (auto bit : sigmap(sig)) {
 						bit_consumers[bit].insert(cell);
 					}
@@ -303,7 +416,7 @@ struct ArithTreeWorker {
 			fanout[sig] = consumers.size();
 
 		for (auto wire : module->wires())
-			if (wire->port_output)
+			if (wire->port_output || wire->get_bool_attribute(ID::keep))
 				for (auto bit : sigmap(SigSpec(wire)))
 					fanout[bit]++;
 
@@ -1926,6 +2039,17 @@ struct ArithTreePass : public Pass {
 		log("        the chain's tree instead of keeping its own multiplier and final\n");
 		log("        adder. Pair it with -sext-const for signed factors.\n");
 		log("\n");
+		log("    -shared-links <n>\n");
+		log("        Also chain a sum that only adders read, <n> times at most, into each\n");
+		log("        of them (default 1, i.e. off). Each reader gets a copy of the sum, cut\n");
+		log("        to the bits it reads, and takes its operands as rows of its own tree\n");
+		log("        instead of waiting for its carries. That takes an adder off the paths\n");
+		log("        through the sum, for a full adder per bit of each copy. Reads by\n");
+		log("        copies count too. A sum is copied even where no tree can take it, for\n");
+		log("        example below -min-width, and -fma-chains and -const-digits leave a\n");
+		log("        product in a copied sum alone. Run this before alumacc, whose $alu are\n");
+		log("        not copied, and opt_merge afterwards to join equal copies.\n");
+		log("\n");
 		log("    -cell-fa\n");
 		log("        Schedule the tree at the depths of a cell library's full adder,\n");
 		log("        whose carry is one gate from any input and whose sum is two gates\n");
@@ -2013,6 +2137,10 @@ struct ArithTreePass : public Pass {
 				opt.const_digits = true;
 				continue;
 			}
+			if (arg == "-shared-links" && argidx + 1 < args.size()) {
+				opt.shared_links = atoi(args[++argidx].c_str());
+				continue;
+			}
 			if (arg == "-min-width" && argidx + 1 < args.size()) {
 				opt.min_width = atoi(args[++argidx].c_str());
 				continue;
@@ -2023,10 +2151,14 @@ struct ArithTreePass : public Pass {
 
 		int prefix_cmos = 0, prefix_kept = 0;
 		for (auto mod : design->selected_modules()) {
+			if (mod->has_processes_warn())
+				continue;
 			pool<IdString> negs = opt.neg_links ? neg_to_sub(mod) : pool<IdString>();
 			// Rejoining moves the parent's other operand up a column, which only -bit-offsets can chain
 			if (opt.bit_offsets)
-				rejoin_stripped_lsbs(mod, opt.signed_links);
+				rejoin_stripped_lsbs(mod, opt.signed_links, opt.shared_links > 1);
+			if (opt.shared_links > 1)
+				copy_shared_sums(mod, opt.shared_links, negs);
 			ArithTreeWorker worker(opt, mod, negs);
 			worker.run();
 			sub_to_neg(mod, negs);

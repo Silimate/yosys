@@ -1,0 +1,205 @@
+# A sum two adders read keeps an adder of its own, which both wait for
+read_verilog <<EOT
+module two_readers(input [15:0] a, b, c, d, output [15:0] y, z);
+	wire [15:0] s = a + b;
+	assign y = s + c;
+	assign z = s + d;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+design -save two_readers
+equiv_opt -assert arith_tree
+design -load postopt
+select -assert-count 3 t:$add
+select -assert-none t:$fa
+
+# With -shared-links each reader adds the sum's operands itself
+design -load two_readers
+equiv_opt -assert arith_tree -shared-links 2
+design -load postopt
+select -assert-count 2 t:$add
+select -assert-count 2 t:$fa
+design -reset
+
+# A third read is one too many, also by an adder that reads the sum already. So is one by a port, a kept
+# wire or any cell but an adder, even of a few bits or through a port hierarchy has not resolved
+read_verilog <<EOT
+module three_readers(input [15:0] a, b, c, d, e, output [15:0] x, y, z);
+	wire [15:0] s = a + b;
+	assign x = s + c;
+	assign y = s + d;
+	assign z = s + e;
+endmodule
+module three_reads(input [15:0] a, b, c, output [15:0] y, z);
+	wire [15:0] s = a + b;
+	assign y = (s << 4) + s;
+	assign z = s + c;
+endmodule
+module port_reader(input [15:0] a, b, c, d, output [15:0] s, y, z);
+	assign s = a + b;
+	assign y = s + c;
+	assign z = s + d;
+endmodule
+module kept_wire(input [15:0] a, b, c, d, output [15:0] y, z);
+	(* keep *) wire [15:0] s = a + b;
+	assign y = s + c;
+	assign z = s + d;
+endmodule
+module kept_slice(input [15:0] a, b, input [3:0] c, output [3:0] y);
+	wire [15:0] s = a + b;
+	(* keep *) wire [3:0] low = s[3:0];
+	assign y = s[3:0] + c;
+endmodule
+module cell_reader(input [15:0] a, b, c, d, output [15:0] y, z, output x);
+	wire [15:0] s = a + b;
+	assign y = s + c;
+	assign z = s + d;
+	assign x = ^s[3:0];
+endmodule
+module instance_reader(input [15:0] a, b, c, d, output [15:0] y, z);
+	wire [15:0] s = a + b;
+	assign y = s + c;
+	assign z = s + d;
+	no_reader u(s, a);
+endmodule
+module no_reader(input [15:0] a, b);
+	wire [15:0] s = a + b;
+endmodule
+EOT
+proc
+arith_tree -shared-links 2
+select -assert-count 4 three_readers/t:$add
+select -assert-count 3 three_reads/t:$add
+select -assert-count 3 port_reader/t:$add
+select -assert-count 3 kept_wire/t:$add
+select -assert-count 2 kept_slice/t:$add
+select -assert-count 3 cell_reader/t:$add
+select -assert-count 3 instance_reader/t:$add
+select -assert-none t:$fa
+design -reset
+
+# Negated constant products of one input that share the partial sum q end in one adder each. x3 is
+# read on both sides of one adder. opt_expr wires q's low bit straight to p's
+read_verilog <<EOT
+module products(input signed [7:0] x, output signed [15:0] y, z);
+	wire signed [15:0] x3 = (x <<< 2) - x;
+	wire signed [15:0] q = (x3 <<< 6) - x3;
+	wire signed [15:0] p = q - (x <<< 1);
+	assign y = -p;
+	assign z = -q;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+opt_expr -fine
+wreduce
+opt_clean
+equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links -neg-links -sext-const -shared-links 4
+design -load postopt
+select -assert-count 2 t:$add t:$sub t:$neg %u %u
+design -reset
+
+# opt_expr -fine wires the low bit of s and u past the adders of t and w. With -shared-links the other
+# adders still read s in one piece. A flop reads u, which keeps its adder
+read_verilog <<EOT
+module rejoin(input clk, input [7:0] a, b, c, d, e, f, output [11:0] w, x, y, z, output reg [11:0] q);
+	wire [11:0] s = a + b;
+	wire [11:0] t = s + (c << 1);
+	wire [11:0] u = a + f;
+	assign w = u + (c << 1);
+	assign x = (s << 2) - f;
+	assign y = s + d;
+	assign z = t + e;
+	always @(posedge clk) q <= u;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+opt_expr -fine
+opt_clean
+design -save rejoin
+arith_tree -bit-offsets
+select -assert-none t:$fa
+design -load rejoin
+equiv_opt -assert arith_tree -bit-offsets -shared-links 3
+design -load postopt
+select -assert-count 5 t:$add t:$sub %u
+design -reset
+
+# A shared sum of a shared sum: t is copied before s, whose readers the copies of t add to
+read_verilog <<EOT
+module nested(input [15:0] a, b, c, d, e, f, output [15:0] x, y, z);
+	wire [15:0] s, t;
+	assign y = t + d;
+	assign z = t + e;
+	assign t = s + c;
+	assign s = a + b;
+	assign x = s + f;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -shared-links 3
+design -load postopt
+select -assert-count 3 t:$add
+design -reset
+
+# A sum is cut to the bits its reader reads, and then so are the sums that one reads
+read_verilog <<EOT
+module unread_top(input [15:0] a, b, c, input [11:0] d, output [11:0] y);
+	wire [15:0] s = a + b;
+	wire [15:0] t = s + c;
+	assign y = t[11:0] + d;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+design -save unread_top
+arith_tree
+select -assert-count 2 t:$add
+design -load unread_top
+equiv_opt -assert arith_tree -shared-links 2
+design -load postopt
+select -assert-count 1 t:$add
+select -assert-count 2 t:$fa
+
+# So are adders that no tree takes
+design -load unread_top
+equiv_opt -assert arith_tree -shared-links 2 -min-width 32
+design -load postopt
+select -assert-count 3 t:$add r:Y_WIDTH=12 %i
+design -reset
+
+# Each reader's copy is as wide as what it reads
+read_verilog <<EOT
+module narrow_reader(input [7:0] a, b, input [8:0] c, input [3:0] d, output [8:0] y, output [3:0] z);
+	wire [8:0] s = a + b;
+	assign y = s + c;
+	assign z = s[3:0] + d;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -shared-links 2
+design -load postopt
+select -assert-count 2 t:$add
+select -assert-count 2 t:$fa
+design -reset
+
+# The copy of a negation is one too: no tree for the zero it subtracts from, and opt_merge joins it again
+read_verilog <<EOT
+module negation(input [7:0] a, b, c, output [7:0] y, z);
+	wire [7:0] n = -a;
+	assign y = n + b;
+	assign z = n + c;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -neg-links -shared-links 2
+design -load postopt
+opt_merge
+select -assert-count 1 t:$neg
+select -assert-none t:$xor t:$sub %u
+design -reset
