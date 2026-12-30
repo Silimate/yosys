@@ -401,7 +401,7 @@ struct ArithTreeWorker {
 		// Build traversal data
 		for (auto cell : module->cells()) {
 			for (auto &[name, sig] : cell->connections()) {
-				if (cell->input(name)) {
+				if (cell->port_dir(name) != RTLIL::PD_OUTPUT) {
 					for (auto bit : sigmap(sig)) {
 						bit_consumers[bit].insert(cell);
 					}
@@ -416,7 +416,7 @@ struct ArithTreeWorker {
 			fanout[sig] = consumers.size();
 
 		for (auto wire : module->wires())
-			if (wire->port_output)
+			if (wire->port_output || wire->get_bool_attribute(ID::keep))
 				for (auto bit : sigmap(SigSpec(wire)))
 					fanout[bit]++;
 

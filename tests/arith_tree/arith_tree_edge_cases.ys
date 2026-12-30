@@ -532,3 +532,21 @@ hierarchy -auto-top
 arith_tree
 select -assert-count 2 t:$add
 design -reset
+
+# A kept wire reads the sum too, and so may an instance of a module that is not there
+read_verilog <<EOT
+module kept_wire(input [7:0] a, b, c, output [7:0] y);
+	(* keep *) wire [7:0] s = a + b;
+	assign y = s + c;
+endmodule
+module unknown_reader(input [7:0] a, b, c, output [7:0] y, q);
+	wire [7:0] s = a + b;
+	assign y = s + c;
+	missing u(.i(s), .o(q));
+endmodule
+EOT
+proc
+arith_tree
+select -assert-count 2 kept_wire/t:$add
+select -assert-count 2 unknown_reader/t:$add
+design -reset

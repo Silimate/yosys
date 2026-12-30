@@ -46,6 +46,11 @@ module kept_wire(input [15:0] a, b, c, d, output [15:0] y, z);
 	assign y = s + c;
 	assign z = s + d;
 endmodule
+module kept_slice(input [15:0] a, b, input [3:0] c, output [3:0] y);
+	wire [15:0] s = a + b;
+	(* keep *) wire [3:0] low = s[3:0];
+	assign y = s[3:0] + c;
+endmodule
 module cell_reader(input [15:0] a, b, c, d, output [15:0] y, z, output x);
 	wire [15:0] s = a + b;
 	assign y = s + c;
@@ -68,6 +73,7 @@ select -assert-count 4 three_readers/t:$add
 select -assert-count 3 three_reads/t:$add
 select -assert-count 3 port_reader/t:$add
 select -assert-count 3 kept_wire/t:$add
+select -assert-count 2 kept_slice/t:$add
 select -assert-count 3 cell_reader/t:$add
 select -assert-count 3 instance_reader/t:$add
 select -assert-none t:$fa
