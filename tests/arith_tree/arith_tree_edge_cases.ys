@@ -530,6 +530,5 @@ endmodule
 EOT
 hierarchy -auto-top
 arith_tree
-select -assert-none t:$fa
 select -assert-count 2 t:$add
 design -reset

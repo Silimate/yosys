@@ -205,7 +205,7 @@ static void rejoin_stripped_lsbs(Module *module, bool signed_links, bool shared_
 			parent->setPort(other, {parent->getPort(other), SigSpec(State::S0, k)});
 			parent->setPort(ID::Y, {parent->getPort(ID::Y), y.extract(0, k)});
 			parent->fixup_parameters();
-			// -shared-links: an adder reading the child's sum from its LSB up still reads all of it from the child
+			// -shared-links: an adder reading the child's sum from its LSB to past the split still reads it from the child
 			if (shared_links) {
 				SigSpec from_lsb = sigmap(y.extract(0, k + 1));
 				pool<Cell *> sharers = readers[from_lsb[k]];
@@ -255,7 +255,7 @@ static void rejoin_stripped_lsbs(Module *module, bool signed_links, bool shared_
 }
 
 // -shared-links: give each adder that reads a sum its own copy of the sum, so that a tree can take
-// the sum's operands in each. A sum read more than `max_reads` times keeps its one adder.
+// the sum's operands in each. One read more than `max_reads` times, or not only by adders, stays as it is.
 static void copy_shared_sums(Module *module, int max_reads, pool<IdString> &negs)
 {
 	typedef std::pair<Cell *, IdString> Port;
@@ -283,7 +283,7 @@ static void copy_shared_sums(Module *module, int max_reads, pool<IdString> &negs
 			for (auto bit : sigmap(wire))
 				kept.insert(bit);
 
-	// Readers first, as copying one adds reads of its own operands. Sums in a loop are never reached.
+	// Readers first, as copying one adds reads of its own operands. Sums in or feeding a loop are never reached.
 	dict<Cell *, pool<Cell *>> operands;
 	dict<Cell *, int> readers;
 	for (auto &[bit, ports] : reads)
@@ -2040,13 +2040,15 @@ struct ArithTreePass : public Pass {
 		log("        adder. Pair it with -sext-const for signed factors.\n");
 		log("\n");
 		log("    -shared-links <n>\n");
-		log("        Chain a sum into each adder that reads it where only adders do, up to\n");
-		log("        this many times (default: 1, one reader). Every reader then takes the\n");
-		log("        sum's operands as rows of its own tree instead of waiting for the\n");
-		log("        sum's carries, which removes an adder from the paths through it for\n");
-		log("        a full adder per bit and extra reader. Run this before alumacc, whose\n");
-		log("        $alu are not copied, and opt_merge afterwards to join equal copies no\n");
-		log("        tree took. Sums narrower than -min-width are copied too.\n");
+		log("        Also chain a sum that only adders read, <n> times at most, into each\n");
+		log("        of them (default 1, i.e. off). Each reader gets a copy of the sum, cut\n");
+		log("        to the bits it reads, and takes its operands as rows of its own tree\n");
+		log("        instead of waiting for its carries. That takes an adder off the paths\n");
+		log("        through the sum, for a full adder per bit of each copy. Reads by\n");
+		log("        copies count too. A sum is copied even where no tree can take it, for\n");
+		log("        example below -min-width, and -fma-chains and -const-digits leave a\n");
+		log("        product in a copied sum alone. Run this before alumacc, whose $alu are\n");
+		log("        not copied, and opt_merge afterwards to join equal copies.\n");
 		log("\n");
 		log("    -cell-fa\n");
 		log("        Schedule the tree at the depths of a cell library's full adder,\n");

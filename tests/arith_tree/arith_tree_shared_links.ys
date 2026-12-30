@@ -22,21 +22,6 @@ select -assert-count 2 t:$add
 select -assert-count 2 t:$fa
 design -reset
 
-# One adder may read a sum on both sides, as x * 5 * 17 does
-read_verilog <<EOT
-module both_sides(input [15:0] a, b, output [23:0] y);
-	wire [23:0] s = a + b;
-	assign y = (s << 4) + s;
-endmodule
-EOT
-hierarchy -auto-top
-proc
-equiv_opt -assert arith_tree -bit-offsets -shared-links 2
-design -load postopt
-select -assert-count 1 t:$add
-select -assert-min 2 t:$fa
-design -reset
-
 # A third read is one too many, also by an adder that reads the sum already. So is one by a port, a kept
 # wire or any cell but an adder, even of a few bits or through a port hierarchy has not resolved
 read_verilog <<EOT
@@ -88,13 +73,13 @@ select -assert-count 3 instance_reader/t:$add
 select -assert-none t:$fa
 design -reset
 
-# Constant products of one input that share a partial sum, one of them negated. Each negation
-# ends in one adder: p reads q shifted by nothing, so opt_expr gives it q's low bit
+# Negated constant products of one input that share the partial sum q end in one adder each. x3 is
+# read on both sides of one adder. opt_expr wires q's low bit straight to p's
 read_verilog <<EOT
-module products(input signed [15:0] x, output signed [31:0] y, z);
-	wire signed [31:0] x3 = (x <<< 2) - x;
-	wire signed [31:0] q = (x3 <<< 6) - x3;
-	wire signed [31:0] p = q - (x <<< 1);
+module products(input signed [7:0] x, output signed [15:0] y, z);
+	wire signed [15:0] x3 = (x <<< 2) - x;
+	wire signed [15:0] q = (x3 <<< 6) - x3;
+	wire signed [15:0] p = q - (x <<< 1);
 	assign y = -p;
 	assign z = -q;
 endmodule
@@ -104,32 +89,80 @@ proc
 opt_expr -fine
 wreduce
 opt_clean
-design -save products
-equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links -neg-links -sext-const
-design -load postopt
-select -assert-min 3 t:$add t:$sub t:$neg %u %u
-design -load products
 equiv_opt -assert arith_tree -bit-offsets -sext-links -signed-links -neg-links -sext-const -shared-links 4
 design -load postopt
 select -assert-count 2 t:$add t:$sub t:$neg %u %u
 design -reset
 
-# Top bits a reader leaves out do not end the chain
+# opt_expr -fine wires the low bit of s and u past the adders of t and w. With -shared-links the other
+# adders still read s in one piece. A flop reads u, which keeps its adder
 read_verilog <<EOT
-module unread_top(input [15:0] a, b, c, d, output [11:0] y, z);
-	wire [15:0] s = a + b;
-	wire [15:0] t = s + c;
-	wire [15:0] u = s + d;
-	assign y = t[11:0];
-	assign z = u[11:0];
+module rejoin(input clk, input [7:0] a, b, c, d, e, f, output [11:0] w, x, y, z, output reg [11:0] q);
+	wire [11:0] s = a + b;
+	wire [11:0] t = s + (c << 1);
+	wire [11:0] u = a + f;
+	assign w = u + (c << 1);
+	assign x = (s << 2) - f;
+	assign y = s + d;
+	assign z = t + e;
+	always @(posedge clk) q <= u;
 endmodule
 EOT
 hierarchy -auto-top
 proc
+opt_expr -fine
+opt_clean
+design -save rejoin
+arith_tree -bit-offsets
+select -assert-none t:$fa
+design -load rejoin
+equiv_opt -assert arith_tree -bit-offsets -shared-links 3
+design -load postopt
+select -assert-count 5 t:$add t:$sub %u
+design -reset
+
+# A shared sum of a shared sum: t is copied before s, whose readers the copies of t add to
+read_verilog <<EOT
+module nested(input [15:0] a, b, c, d, e, f, output [15:0] x, y, z);
+	wire [15:0] s, t;
+	assign y = t + d;
+	assign z = t + e;
+	assign t = s + c;
+	assign s = a + b;
+	assign x = s + f;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+equiv_opt -assert arith_tree -shared-links 3
+design -load postopt
+select -assert-count 3 t:$add
+design -reset
+
+# A sum is cut to the bits its reader reads, and then so are the sums that one reads
+read_verilog <<EOT
+module unread_top(input [15:0] a, b, c, input [11:0] d, output [11:0] y);
+	wire [15:0] s = a + b;
+	wire [15:0] t = s + c;
+	assign y = t[11:0] + d;
+endmodule
+EOT
+hierarchy -auto-top
+proc
+design -save unread_top
+arith_tree
+select -assert-count 2 t:$add
+design -load unread_top
 equiv_opt -assert arith_tree -shared-links 2
 design -load postopt
-select -assert-count 2 t:$add
+select -assert-count 1 t:$add
 select -assert-count 2 t:$fa
+
+# So are adders that no tree takes
+design -load unread_top
+equiv_opt -assert arith_tree -shared-links 2 -min-width 32
+design -load postopt
+select -assert-count 3 t:$add r:Y_WIDTH=12 %i
 design -reset
 
 # Each reader's copy is as wide as what it reads
@@ -163,3 +196,4 @@ design -load postopt
 opt_merge
 select -assert-count 1 t:$neg
 select -assert-none t:$xor t:$sub %u
+design -reset
