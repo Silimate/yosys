@@ -45,6 +45,10 @@
 //   basic_property implies basic_property
 //   basic_property iff basic_property
 //
+// SILIMATE: what the grammar above leaves out is read by violates(), which nests any of: not, and, or, implies, iff, if/else, |->, |=>,
+// #-#, #=#, nexttime, always, until, until_with, accept_on, reject_on, strong and weak. What only an endless trace could violate,
+// such as a s_until b, is an error.
+//
 // sequence:
 //   expression
 //   sequence ##N sequence
@@ -454,6 +458,8 @@ struct SvaFsm
 		return true;
 	}
 
+	unsigned long long dfsm_edges = 0;
+
 	void create_dnode(const vector<int> &state, bool firstmatch, bool condaccept)
 	{
 		if (dnodes.count(state) != 0)
@@ -483,6 +489,12 @@ struct SvaFsm
 			parser_error(stringf("SVA DFSM state ctrl signal has %d (>%d) bits. Stopping to prevent exponential design size explosion.\n",
 					GetSize(dnode.ctrl), verific_sva_fsm_limit));
 		}
+
+		// SILIMATE: many states under that limit explode too, so the machine gets what 16 states at it take
+		dfsm_edges += 1ull << GetSize(dnode.ctrl);
+		if (dfsm_edges >> 4 > 1ull << verific_sva_fsm_limit)
+			parser_error(stringf("SVA DFSM has more than %llu transitions. Stopping to prevent exponential design size explosion.\n",
+					16ull << verific_sva_fsm_limit));
 
 		for (unsigned long long i = 0; i < (1ull << GetSize(dnode.ctrl)); i++)
 		{
@@ -675,6 +687,10 @@ struct SvaFsm
 
 			if (it.first == vector<int>{startNode})
 				dnode.statesig = module->Or(NEW_ID, dnode.statesig, trigger_sig);
+
+			// SILIMATE: as in getAccept()
+			if (disable_sig != State::S0)
+				dnode.statesig = module->And(NEW_ID, dnode.statesig, module->Not(NEW_ID, disable_sig));
 		}
 
 		for (auto &it : dnodes)
@@ -1540,6 +1556,13 @@ struct VerificSvaImporter
 			parser_error("Unsupported bounded eventually", inst);
 	}
 
+	// SILIMATE: whether INST, an eventually, is for violates(), which reads a cover's and one with a last cycle to happen in
+	bool is_bounded_eventually(Instance *inst)
+	{
+		const char *sva_high_s = inst->GetAttValue("sva:high");
+		return mode_cover || (!mode_trigger && sva_high_s != nullptr && strcmp(sva_high_s, "$"));
+	}
+
 	bool eventually_property(Net *&net, SigBit &trig)
 	{
 		Instance *inst = net_to_ast_driver(net);
@@ -1557,6 +1580,9 @@ struct VerificSvaImporter
 
 		if (inst->Type() == PRIM_SVA_S_EVENTUALLY || inst->Type() == PRIM_SVA_EVENTUALLY)
 		{
+			if (is_bounded_eventually(inst))
+				return false;
+
 			check_eventually(inst);
 
 			net = inst->GetInput();
@@ -1577,6 +1603,9 @@ struct VerificSvaImporter
 				return false;
 
 			if (consequent_inst->Type() != PRIM_SVA_S_EVENTUALLY && consequent_inst->Type() != PRIM_SVA_EVENTUALLY)
+				return false;
+
+			if (is_bounded_eventually(consequent_inst))
 				return false;
 
 			check_eventually(consequent_inst);
@@ -1734,6 +1763,735 @@ struct VerificSvaImporter
 		}
 	}
 
+	// ----------------------------------------------------------
+	// SILIMATE: properties past the grammar parse_property() reads, by what violates them
+
+	// 1 while accept_on ends the attempts of the property being read
+	SigBit abort_sig = State::S0;
+
+	// Whether it reads an accept_on or reject_on that isn't the sync_ one, whose condition counts at any time: it's read only at the
+	// property's clock, so the cell is marked sva_async_abort for a tool whose inputs may change between its edges
+	bool async_abort = false;
+
+	bool is_sequence_type(Instance *inst)
+	{
+		return inst->Type() == PRIM_SVA_FIRST_MATCH || inst->Type() == PRIM_SVA_NEXTTIME || inst->Type() == PRIM_SVA_S_NEXTTIME ||
+				inst->Type() == PRIM_SVA_SEQ_CONCAT || inst->Type() == PRIM_SVA_CONSECUTIVE_REPEAT ||
+				inst->Type() == PRIM_SVA_NON_CONSECUTIVE_REPEAT || inst->Type() == PRIM_SVA_GOTO_REPEAT ||
+				inst->Type() == PRIM_SVA_SEQ_OR || inst->Type() == PRIM_SVA_OR || inst->Type() == PRIM_SVA_SEQ_AND ||
+				inst->Type() == PRIM_SVA_AND || inst->Type() == PRIM_SVA_INTERSECT || inst->Type() == PRIM_SVA_WITHIN ||
+				inst->Type() == PRIM_SVA_THROUGHOUT;
+	}
+
+	// The body of a clocked property or sequence, whose clock must be this property's
+	Net *unclocked(Net *net)
+	{
+		for (Instance *inst = net_to_ast_driver(net); inst != nullptr && inst->Type() == PRIM_SVA_AT; inst = net_to_ast_driver(net)) {
+			VerificClocking new_clocking(importer, net);
+			if (new_clocking.cond_net != nullptr || !clocking.property_matches_sequence(new_clocking))
+				parser_error("Mixed clocking is currently not supported", inst);
+			net = new_clocking.body_net;
+		}
+		return net;
+	}
+
+	// Whether parse_sequence() reads NET
+	bool is_sequence(Net *net)
+	{
+		net = unclocked(net);
+		if (check_expression(net))
+			return true;
+
+		Instance *inst = net_to_ast_driver(net);
+		if (!is_sequence_type(inst))
+			return false;
+		if (inst->Type() == PRIM_SVA_FIRST_MATCH || inst->Type() == PRIM_SVA_NEXTTIME || inst->Type() == PRIM_SVA_S_NEXTTIME ||
+				inst->Type() == PRIM_SVA_CONSECUTIVE_REPEAT || inst->Type() == PRIM_SVA_NON_CONSECUTIVE_REPEAT ||
+				inst->Type() == PRIM_SVA_GOTO_REPEAT)
+			return is_sequence(inst->GetInput());
+		return is_sequence(inst->GetInput1()) && is_sequence(inst->GetInput2());
+	}
+
+	// Whether every match of the sequence NET ends within a set number of cycles
+	bool is_bounded(Net *net)
+	{
+		net = unclocked(net);
+		if (check_expression(net))
+			return true;
+
+		Instance *inst = net_to_ast_driver(net);
+		const char *sva_high_s = inst->GetAttValue("sva:high");
+		if (inst->Type() == PRIM_SVA_NON_CONSECUTIVE_REPEAT || inst->Type() == PRIM_SVA_GOTO_REPEAT ||
+				(sva_high_s != nullptr && !strcmp(sva_high_s, "$")))
+			return false;
+		if (inst->Type() == PRIM_SVA_FIRST_MATCH || inst->Type() == PRIM_SVA_NEXTTIME || inst->Type() == PRIM_SVA_S_NEXTTIME ||
+				inst->Type() == PRIM_SVA_CONSECUTIVE_REPEAT)
+			return is_bounded(inst->GetInput());
+		return is_bounded(inst->GetInput1()) && is_bounded(inst->GetInput2());
+	}
+
+	// The fewest and the most cycles a match of the sequence NET, which is_bounded(), takes
+	std::pair<int, int> lengths(Net *net)
+	{
+		net = unclocked(net);
+		if (check_expression(net))
+			return {1, 1};
+
+		Instance *inst = net_to_ast_driver(net);
+		int low, high;
+		bool inf;
+		parse_range(inst, low, high, inf);
+		if (inst->Type() == PRIM_SVA_FIRST_MATCH)
+			return lengths(inst->GetInput());
+		if (inst->Type() == PRIM_SVA_NEXTTIME || inst->Type() == PRIM_SVA_S_NEXTTIME) {
+			auto [least, most] = lengths(inst->GetInput());
+			return {low + least, low + most};
+		}
+		if (inst->Type() == PRIM_SVA_CONSECUTIVE_REPEAT) {
+			auto [least, most] = lengths(inst->GetInput());
+			return {low * least, high * most};
+		}
+		auto [least_a, most_a] = lengths(inst->GetInput1());
+		auto [least_b, most_b] = lengths(inst->GetInput2());
+		if (inst->Type() == PRIM_SVA_SEQ_CONCAT)
+			return {least_a + low + least_b - 1, most_a + high + most_b - 1};
+		if (inst->Type() == PRIM_SVA_SEQ_OR || inst->Type() == PRIM_SVA_OR)
+			return {std::min(least_a, least_b), std::max(most_a, most_b)};
+		if (inst->Type() == PRIM_SVA_THROUGHOUT || inst->Type() == PRIM_SVA_WITHIN)
+			return {least_b, most_b};
+		if (inst->Type() == PRIM_SVA_INTERSECT)
+			return {std::max(least_a, least_b), std::min(most_a, most_b)};
+		return {std::max(least_a, least_b), std::max(most_a, most_b)};
+	}
+
+	// Whether NET is a sequence each attempt at which has one match at most, as all take as many cycles
+	bool has_one_length(Net *net)
+	{
+		if (!is_sequence(net) || !is_bounded(net))
+			return false;
+		auto [least, most] = lengths(net);
+		return least == most;
+	}
+
+	// Whether INST, an if, has no else, or one that's always 1, which Verific gives for none
+	bool is_lone_if(Instance *inst) { return inst->Type() == PRIM_SVA_IF && (inst->GetInput1() == nullptr || inst->GetInput1()->IsPwr()); }
+
+	// Whether an attempt at the property NET may be vacuous, as IEEE 1800 16.14.8 has it, by an antecedent with no match or that fails,
+	// a false condition with no else, or an abort: one that holds, one that fails or any
+	enum class Outcome { holds, fails, any };
+	bool may_be_vacuous(Net *net, Outcome outcome = Outcome::any)
+	{
+		int strength;
+		net = unwrapped(net, strength);
+		if (is_sequence(net))
+			return false;
+		Instance *inst = net_to_ast_driver(net);
+		// an implication fails, and a followed-by holds, only by a match, and an abort decides one way
+		if (is_implication(inst) || is_followed_by(inst))
+			return outcome != (is_implication(inst) ? Outcome::fails : Outcome::holds) || may_be_vacuous(inst->GetInput2(), outcome);
+		if (is_abort(inst)) {
+			bool accepts = inst->Type() == PRIM_SVA_ACCEPT_ON || inst->Type() == PRIM_SVA_SYNC_ACCEPT_ON;
+			return outcome != (accepts ? Outcome::fails : Outcome::holds) || may_be_vacuous(inst->GetInput2(), outcome);
+		}
+		// an implies fails only if its antecedent holds, and an if with no else only if its condition does
+		if (inst->Type() == PRIM_SVA_IMPLIES)
+			return outcome != Outcome::fails || may_be_vacuous(inst->GetInput1(), Outcome::holds) || may_be_vacuous(inst->GetInput2(), outcome);
+		if (is_lone_if(inst))
+			return outcome != Outcome::fails || may_be_vacuous(inst->GetInput2(), outcome);
+		if (inst->Type() == PRIM_SVA_NOT)
+			return may_be_vacuous(inst->GetInput(), outcome == Outcome::holds ? Outcome::fails : outcome == Outcome::fails ? Outcome::holds : outcome);
+		if (inst->Type() == PRIM_SVA_NEXTTIME || inst->Type() == PRIM_SVA_S_NEXTTIME)
+			return may_be_vacuous(inst->GetInput(), outcome);
+		if (inst->Type() == PRIM_SVA_ALWAYS || inst->Type() == PRIM_SVA_S_ALWAYS || inst->Type() == PRIM_SVA_EVENTUALLY ||
+				inst->Type() == PRIM_SVA_S_EVENTUALLY)
+			return may_be_vacuous(inst->GetInput());
+		if (inst->Type() == PRIM_SVA_AND || inst->Type() == PRIM_SVA_OR) {
+			// one side that can't be is enough, and where one side decides it, that it isn't as it does
+			if (!may_be_vacuous(inst->GetInput1()) || !may_be_vacuous(inst->GetInput2()))
+				return false;
+			if (outcome != (inst->Type() == PRIM_SVA_AND ? Outcome::fails : Outcome::holds))
+				return true;
+		} else if (inst->Type() != PRIM_SVA_IF)
+			outcome = Outcome::any;
+		return may_be_vacuous(inst->GetInput1(), outcome) || may_be_vacuous(inst->GetInput2(), outcome);
+	}
+
+	// Whether parse_property() reads NET
+	bool is_basic_property(Net *net)
+	{
+		Instance *inst = net_to_ast_driver(net);
+		if (inst == nullptr)
+			return true;
+
+		if (inst->Type() == PRIM_SVA_OVERLAPPED_IMPLICATION || inst->Type() == PRIM_SVA_NON_OVERLAPPED_IMPLICATION ||
+				(mode_cover && (inst->Type() == PRIM_SVA_OVERLAPPED_FOLLOWED_BY || inst->Type() == PRIM_SVA_NON_OVERLAPPED_FOLLOWED_BY)))
+		{
+			if (!is_sequence(inst->GetInput1()))
+				return false;
+			net = inst->GetInput2();
+			inst = net_to_ast_driver(net);
+			if (inst != nullptr && (inst->Type() == PRIM_SVA_ALWAYS || inst->Type() == PRIM_SVA_S_ALWAYS)) {
+				// it takes a cover's to be hit by the first cycle it holds in, and reads one with a range as if it had none
+				if (mode_cover)
+					return false;
+				int low, high;
+				bool inf;
+				parse_range(inst, low, high, inf);
+				if (low != 0 || !inf)
+					return false;
+				net = inst->GetInput();
+			} else
+			if (inst != nullptr && (inst->Type() == PRIM_SVA_UNTIL || inst->Type() == PRIM_SVA_S_UNTIL ||
+					inst->Type() == PRIM_SVA_UNTIL_WITH || inst->Type() == PRIM_SVA_S_UNTIL_WITH)) {
+				if (mode_cover || !check_expression(inst->GetInput2()))
+					return false;
+				net = inst->GetInput1();
+			}
+			inst = net_to_ast_driver(net);
+		}
+
+		if (inst != nullptr && inst->Type() == PRIM_SVA_NOT)
+			net = inst->GetInput();
+		else if (is_and(inst))
+			return false;
+		return is_sequence(net);
+	}
+
+	// An "and", which is violated as either side is, and covered as both are. As a sequence's it takes one machine for both, whose states multiply.
+	bool is_and(Instance *inst) { return inst != nullptr && (inst->Type() == PRIM_SVA_AND || inst->Type() == PRIM_SVA_SEQ_AND); }
+
+	SigBit sva_not(SigBit a) { return a == State::S0 ? SigBit(State::S1) : a == State::S1 ? SigBit(State::S0) : SigBit(module->Not(NEW_ID, a)); }
+
+	SigBit sva_and(SigBit a, SigBit b)
+	{
+		if (a == State::S0 || b == State::S0)
+			return State::S0;
+		return a == State::S1 ? b : b == State::S1 ? a : SigBit(module->And(NEW_ID, a, b));
+	}
+
+	SigBit sva_or(SigBit a, SigBit b) { return sva_not(sva_and(sva_not(a), sva_not(b))); }
+
+	SigBit unaborted(SigBit sig) { return sva_and(sig, sva_not(abort_sig)); }
+
+	// SIG in the cycle before, N times over
+	SigBit delayed(SigBit sig, int n = 1)
+	{
+		for (; n > 0 && sig != State::S0; n--) {
+			Wire *w = module->addWire(NEW_ID);
+			clocking.addDff(NEW_ID, sig, w, State::S0);
+			sig = unaborted(w);
+		}
+		return sig;
+	}
+
+	// Whether SIG has been 1, in this cycle or one before, and since then CTRL was in each before this one
+	SigBit ongoing(SigBit sig, SigBit ctrl = State::S1)
+	{
+		if (sig == State::S0)
+			return sig;
+		Wire *w = module->addWire(NEW_ID);
+		SigBit now = unaborted(sva_or(sig, w));
+		clocking.addDff(NEW_ID, sva_and(now, ctrl), w, State::S0);
+		return now;
+	}
+
+	// One of the attempts SIG starts, any one: a solver looking for a violation picks it. An assumption must rule out every attempt's.
+	SigBit one_of(SigBit sig, Instance *inst)
+	{
+		if (mode_assume)
+			parser_error(inst);
+		Wire *done = module->addWire(NEW_ID);
+		SigBit pick = sva_and(sva_and(sig, module->Anyseq(NEW_ID, 1)), sva_not(done));
+		clocking.addDff(NEW_ID, sva_or(pick, done), done, State::S0);
+		return pick;
+	}
+
+	void parse_range(Instance *inst, int &low, int &high, bool &inf)
+	{
+		const char *sva_low_s = inst->GetAttValue("sva:low");
+		const char *sva_high_s = inst->GetAttValue("sva:high");
+		low = sva_low_s != nullptr ? atoi(sva_low_s) : 0;
+		inf = sva_high_s == nullptr || !strcmp(sva_high_s, "$");
+		high = inf ? low : atoi(sva_high_s);
+	}
+
+	void parse_attempts(Net *net, SigBit start, SigBit *accept_p, SigBit *reject_p)
+	{
+		SvaFsm fsm(clocking, start);
+		fsm.parser_error = [&](std::string msg) { this->parser_error(msg); };
+		if (abort_sig != State::S0)
+			fsm.pushDisable(abort_sig);
+		int node = parse_sequence(fsm, fsm.createStartNode(), net);
+		fsm.createLink(node, fsm.acceptNode);
+		get_fsm_accept_reject(fsm, accept_p, reject_p);
+	}
+
+	bool is_implication(Instance *inst)
+	{
+		return inst->Type() == PRIM_SVA_OVERLAPPED_IMPLICATION || inst->Type() == PRIM_SVA_NON_OVERLAPPED_IMPLICATION;
+	}
+	bool is_followed_by(Instance *inst)
+	{
+		return inst->Type() == PRIM_SVA_OVERLAPPED_FOLLOWED_BY || inst->Type() == PRIM_SVA_NON_OVERLAPPED_FOLLOWED_BY;
+	}
+	bool is_abort(Instance *inst)
+	{
+		return inst->Type() == PRIM_SVA_ACCEPT_ON || inst->Type() == PRIM_SVA_SYNC_ACCEPT_ON || inst->Type() == PRIM_SVA_REJECT_ON ||
+				inst->Type() == PRIM_SVA_SYNC_REJECT_ON;
+	}
+	int step(Instance *inst)
+	{
+		return inst->Type() == PRIM_SVA_NON_OVERLAPPED_IMPLICATION || inst->Type() == PRIM_SVA_NON_OVERLAPPED_FOLLOWED_BY ? 1 : 0;
+	}
+
+	// The body of strong() or weak(), with STRENGTH set to 1 or -1 for them, 0 for neither
+	Net *unwrapped(Net *net, int &strength)
+	{
+		strength = 0;
+		net = unclocked(net);
+		for (Instance *inst = net_to_ast_driver(net); inst != nullptr && (inst->Type() == PRIM_SVA_STRONG || inst->Type() == PRIM_SVA_WEAK);
+				inst = net_to_ast_driver(net)) {
+			strength = inst->Type() == PRIM_SVA_STRONG ? 1 : -1;
+			net = unclocked(inst->GetInput());
+		}
+		return net;
+	}
+
+	SigBit abort_condition(Instance *inst)
+	{
+		async_abort |= inst->Type() == PRIM_SVA_ACCEPT_ON || inst->Type() == PRIM_SVA_REJECT_ON;
+		return parse_expression(inst->GetInput1());
+	}
+
+	// Whether the property NET is decided by the cycle it's attempted in alone, as an expression is: 1 in VALUE where it holds. With
+	// no VALUE nothing is made.
+	bool is_state(Net *net, SigBit *value = nullptr)
+	{
+		int strength;
+		net = unwrapped(net, strength);
+
+		if (check_expression(net)) {
+			if (value != nullptr)
+				*value = parse_expression(net);
+			return true;
+		}
+
+		Instance *inst = net_to_ast_driver(net);
+		SigBit a, b, *a_p = value ? &a : nullptr, *b_p = value ? &b : nullptr;
+
+		if (inst->Type() == PRIM_SVA_NOT) {
+			if (!is_state(inst->GetInput(), a_p))
+				return false;
+			if (value != nullptr)
+				*value = sva_not(a);
+			return true;
+		}
+
+		if (inst->Type() == PRIM_SVA_IF) {
+			if (!is_state(inst->GetInput2()) || !is_state(inst->GetInput1()))
+				return false;
+			if (value != nullptr) {
+				SigBit cond = parse_expression(inst->GetInput3());
+				is_state(inst->GetInput2(), &a);
+				is_state(inst->GetInput1(), &b);
+				*value = sva_and(sva_or(sva_not(cond), a), sva_or(cond, b));
+			}
+			return true;
+		}
+
+		if (is_abort(inst)) {
+			if (!is_state(inst->GetInput2(), a_p))
+				return false;
+			if (value != nullptr) {
+				b = abort_condition(inst);
+				*value = inst->Type() == PRIM_SVA_ACCEPT_ON || inst->Type() == PRIM_SVA_SYNC_ACCEPT_ON ? sva_or(a, b) : sva_and(a, sva_not(b));
+			}
+			return true;
+		}
+
+		bool implies = inst->Type() == PRIM_SVA_IMPLIES || inst->Type() == PRIM_SVA_OVERLAPPED_IMPLICATION;
+		bool both = inst->Type() == PRIM_SVA_AND || inst->Type() == PRIM_SVA_OVERLAPPED_FOLLOWED_BY;
+		if (!implies && !both && inst->Type() != PRIM_SVA_OR && inst->Type() != PRIM_SVA_IFF)
+			return false;
+		if (!is_state(inst->GetInput1()) || !is_state(inst->GetInput2()))
+			return false;
+		if (value != nullptr) {
+			is_state(inst->GetInput1(), a_p);
+			is_state(inst->GetInput2(), b_p);
+			if (inst->Type() == PRIM_SVA_IFF)
+				*value = sva_or(sva_and(a, b), sva_and(sva_not(a), sva_not(b)));
+			else
+				*value = both ? sva_and(a, b) : sva_or(implies ? sva_not(a) : a, b);
+		}
+		return true;
+	}
+
+	SigBit state(Net *net)
+	{
+		SigBit value;
+		is_state(net, &value);
+		return value;
+	}
+
+	// Whether the one attempt at NET that TOKEN starts has been decided by this cycle: PASS and FAIL stay 1 once they are. With COVERED,
+	// NET is an abort operator, and one it decides isn't.
+	struct Decided {
+		SigBit pass, fail;
+	};
+	Decided decide(Net *net, SigBit token, bool covered = false)
+	{
+		int strength;
+		net = unwrapped(net, strength);
+
+		if (!covered && is_state(net)) {
+			SigBit sig = state(net);
+			return {ongoing(sva_and(token, sig)), ongoing(sva_and(token, sva_not(sig)))};
+		}
+
+		Instance *inst = net_to_ast_driver(net);
+
+		if (is_sequence(net)) {
+			SigBit accept, reject;
+			parse_attempts(net, token, &accept, &reject);
+			return {ongoing(accept), ongoing(reject)};
+		}
+
+		if (inst->Type() == PRIM_SVA_NOT) {
+			Decided a = decide(inst->GetInput(), token);
+			return {a.fail, a.pass};
+		}
+
+		if (inst->Type() == PRIM_SVA_AND || inst->Type() == PRIM_SVA_OR || inst->Type() == PRIM_SVA_IMPLIES || inst->Type() == PRIM_SVA_IFF) {
+			Decided a = decide(inst->GetInput1(), token), b = decide(inst->GetInput2(), token);
+			if (inst->Type() == PRIM_SVA_AND)
+				return {sva_and(a.pass, b.pass), sva_or(a.fail, b.fail)};
+			if (inst->Type() == PRIM_SVA_OR)
+				return {sva_or(a.pass, b.pass), sva_and(a.fail, b.fail)};
+			if (inst->Type() == PRIM_SVA_IMPLIES)
+				return {sva_or(a.fail, b.pass), sva_and(a.pass, b.fail)};
+			return {sva_or(sva_and(a.pass, b.pass), sva_and(a.fail, b.fail)), sva_or(sva_and(a.pass, b.fail), sva_and(a.fail, b.pass))};
+		}
+
+		if (inst->Type() == PRIM_SVA_IF) {
+			SigBit cond = parse_expression(inst->GetInput3());
+			Decided a = decide(inst->GetInput2(), sva_and(token, cond)), b = decide(inst->GetInput1(), sva_and(token, sva_not(cond)));
+			return {sva_or(a.pass, b.pass), sva_or(a.fail, b.fail)};
+		}
+
+		if (inst->Type() == PRIM_SVA_NEXTTIME || inst->Type() == PRIM_SVA_S_NEXTTIME) {
+			int low, high;
+			bool inf;
+			parse_range(inst, low, high, inf);
+			return decide(inst->GetInput(), delayed(token, low));
+		}
+
+		if ((is_implication(inst) || is_followed_by(inst)) && has_one_length(inst->GetInput1())) {
+			SigBit match, none;
+			parse_attempts(inst->GetInput1(), token, &match, &none);
+			SigBit unmet = ongoing(none);
+			Decided a = decide(inst->GetInput2(), delayed(match, step(inst)));
+			return is_implication(inst) ? Decided{sva_or(unmet, a.pass), a.fail} : Decided{a.pass, sva_or(unmet, a.fail)};
+		}
+
+		if ((inst->Type() == PRIM_SVA_UNTIL || inst->Type() == PRIM_SVA_UNTIL_WITH) && is_state(inst->GetInput1()) &&
+				is_state(inst->GetInput2())) {
+			bool with = inst->Type() == PRIM_SVA_UNTIL_WITH;
+			SigBit holds = state(inst->GetInput1()), until = state(inst->GetInput2());
+			SigBit run = ongoing(token, sva_and(holds, sva_not(until)));
+			return {ongoing(sva_and(run, with ? sva_and(until, holds) : until)),
+					ongoing(sva_and(run, with ? sva_not(holds) : sva_and(sva_not(holds), sva_not(until))))};
+		}
+
+		bool always = inst->Type() == PRIM_SVA_ALWAYS || inst->Type() == PRIM_SVA_S_ALWAYS;
+		if ((always || inst->Type() == PRIM_SVA_EVENTUALLY || inst->Type() == PRIM_SVA_S_EVENTUALLY) && is_state(inst->GetInput())) {
+			int low, high;
+			bool inf;
+			parse_range(inst, low, high, inf);
+			// whether any cycle so far, or any at all once the last is past, is the one that decides it
+			SigBit sig = state(inst->GetInput()), decides = always ? sva_not(sig) : sig;
+			SigBit now = delayed(token, low), found = sva_and(inf ? ongoing(now) : now, decides), last = now;
+			for (int i = low; i < high && !inf; i++) {
+				last = delayed(last);
+				found = sva_or(found, sva_and(last, decides));
+			}
+			found = ongoing(found);
+			SigBit none = inf ? SigBit(State::S0) : sva_and(ongoing(last), sva_not(found));
+			return always ? Decided{none, found} : Decided{found, none};
+		}
+
+		if (is_abort(inst)) {
+			// the condition decides it if the property isn't decided before, even if it is in the same cycle
+			SigBit cond = abort_condition(inst);
+			Decided a = decide(inst->GetInput2(), token);
+			SigBit ended = ongoing(sva_and(sva_and(ongoing(token), cond), sva_not(delayed(sva_or(a.pass, a.fail)))));
+			if (covered)
+				return {sva_and(a.pass, sva_not(ended)), sva_and(a.fail, sva_not(ended))};
+			if (inst->Type() == PRIM_SVA_ACCEPT_ON || inst->Type() == PRIM_SVA_SYNC_ACCEPT_ON)
+				return {sva_or(a.pass, ended), sva_and(a.fail, sva_not(ended))};
+			return {sva_and(a.pass, sva_not(ended)), sva_or(a.fail, ended)};
+		}
+
+		parser_error(inst);
+	}
+
+	// Whether only a trace without an end violates some attempt at NET, which decide() reads, or with NEGATED at not NET
+	bool is_endless(Net *net, bool negated)
+	{
+		int strength;
+		net = unwrapped(net, strength);
+		if (is_state(net))
+			return false;
+		if (is_sequence(net))
+			return (strength > 0 || mode_cover) != negated && !is_bounded(net);
+
+		Instance *inst = net_to_ast_driver(net);
+		if (inst->Type() == PRIM_SVA_NOT)
+			return is_endless(inst->GetInput(), !negated);
+		if (inst->Type() == PRIM_SVA_IFF)
+			return is_endless(inst->GetInput1(), false) || is_endless(inst->GetInput1(), true) || is_endless(inst->GetInput2(), false) ||
+					is_endless(inst->GetInput2(), true);
+		if (inst->Type() == PRIM_SVA_AND || inst->Type() == PRIM_SVA_OR || inst->Type() == PRIM_SVA_IMPLIES || inst->Type() == PRIM_SVA_IF)
+			return is_endless(inst->GetInput1(), inst->Type() == PRIM_SVA_IMPLIES ? !negated : negated) || is_endless(inst->GetInput2(), negated);
+		if (is_implication(inst) || is_followed_by(inst) || is_abort(inst))
+			return is_endless(inst->GetInput2(), negated);
+		if (inst->Type() == PRIM_SVA_UNTIL || inst->Type() == PRIM_SVA_UNTIL_WITH)
+			return negated && !mode_cover;
+		if (inst->Type() == PRIM_SVA_NEXTTIME || inst->Type() == PRIM_SVA_S_NEXTTIME)
+			return is_endless(inst->GetInput(), negated);
+
+		bool always = inst->Type() == PRIM_SVA_ALWAYS || inst->Type() == PRIM_SVA_S_ALWAYS;
+		if (always || inst->Type() == PRIM_SVA_EVENTUALLY || inst->Type() == PRIM_SVA_S_EVENTUALLY) {
+			int low, high;
+			bool inf;
+			parse_range(inst, low, high, inf);
+			return (inf && always == negated) || is_endless(inst->GetInput(), negated);
+		}
+		return true;
+	}
+
+	// The attempts at NET, or with NEGATED at not NET, that each of TOKENS, signals of one cycle each, starts: whether all that
+	// were started are violated, and all of TOKENS' cycles are past
+	SigBit all_violated(Net *net, const std::vector<std::pair<SigBit, SigBit>> &tokens, bool negated)
+	{
+		// more copies of it than this, one for each, aren't worth making
+		if (tokens.size() > 64)
+			parser_error(net_to_ast_driver(net));
+		SigBit sig = State::S1;
+		for (auto &[due, token] : tokens)
+			sig = sva_and(sig, ongoing(sva_or(violates(net, sva_and(due, token), negated), sva_and(due, sva_not(token)))));
+		return sig;
+	}
+
+	// 1 in a cycle by which an attempt at NET, or with NEGATED at not NET, that START starts is violated; with COVERED only by one that
+	// isn't decided vacuously, as a cover is to be hit
+	SigBit violates(Net *net, SigBit start, bool negated, bool covered = false)
+	{
+		int strength;
+		net = unwrapped(net, strength);
+
+		Instance *inst = net_to_ast_driver(net);
+		Outcome outcome = negated ? Outcome::holds : Outcome::fails;
+		covered = covered && may_be_vacuous(net, outcome);
+
+		if (!covered && is_state(net)) {
+			SigBit sig = state(net);
+			return sva_and(start, negated ? sig : sva_not(sig));
+		}
+
+		// both violated, which for one not an expression is so of one attempt at a time
+		auto both = [&](Net *a, bool not_a, Net *b, bool not_b) -> SigBit {
+			for (int i = 0; i < 2; i++, std::swap(a, b), std::swap(not_a, not_b))
+				if (is_state(a))
+					return violates(b, violates(a, start, not_a), not_b);
+			SigBit token = one_of(start, inst);
+			return sva_and(ongoing(violates(a, token, not_a)), ongoing(violates(b, token, not_b)));
+		};
+		auto either = [&](Net *a, bool not_a, Net *b, bool not_b) -> SigBit {
+			return sva_or(violates(a, start, not_a), violates(b, start, not_b));
+		};
+
+		if (covered) {
+			if (inst->Type() == PRIM_SVA_AND || inst->Type() == PRIM_SVA_OR || inst->Type() == PRIM_SVA_IMPLIES) {
+				Net *a = inst->GetInput1(), *b = inst->GetInput2();
+				SigBit token = one_of(start, inst);
+				auto met = [&](Net *side, bool by_not, bool by) { return ongoing(violates(side, token, by_not, by)); };
+				// an implies holds or fails so only if its antecedent holds, neither of its sides vacuously
+				if (inst->Type() == PRIM_SVA_IMPLIES)
+					return sva_and(met(a, true, true), met(b, negated, true));
+				// of the others it takes one side that isn't vacuous: where both must go one way, either of them
+				if ((inst->Type() == PRIM_SVA_AND) == negated)
+					return sva_or(sva_and(met(a, negated, true), met(b, negated, false)), sva_and(met(a, negated, false), met(b, negated, true)));
+				// and where one side is enough, that one, or the other though it goes the other way
+				auto one = [&](Net *side, Net *other) {
+					return sva_or(met(side, negated, true), sva_and(met(side, negated, false), met(other, !negated, true)));
+				};
+				return sva_or(one(a, b), one(b, a));
+			}
+			if (is_abort(inst) && !may_be_vacuous(inst->GetInput2(), outcome) && !is_endless(net, negated)) {
+				Decided a = decide(net, one_of(start, inst), true);
+				return negated ? a.pass : a.fail;
+			}
+			if (inst->Type() != PRIM_SVA_NOT && inst->Type() != PRIM_SVA_IF && inst->Type() != PRIM_SVA_NEXTTIME &&
+					inst->Type() != PRIM_SVA_S_NEXTTIME && !is_implication(inst) && !is_followed_by(inst))
+				parser_error(inst);
+		}
+
+		if (is_and(inst) && !negated) {
+			// strong() and weak() are of sequences, so what strength says is of each side
+			if (strength != 0 && !(is_bounded(net)))
+				parser_error(inst);
+			return either(inst->GetInput1(), false, inst->GetInput2(), false);
+		}
+		if (is_and(inst) && mode_cover)
+			return both(inst->GetInput1(), true, inst->GetInput2(), true);
+
+		if (is_sequence(net)) {
+			// a cover's is strong, and an assertion's weak, as IEEE 1800 has them; one with no end that must match, or that not
+			// says must fail to, is violated only by an endless trace
+			bool strong = strength > 0 || mode_cover;
+			if (strong != negated && !is_bounded(net))
+				parser_error(inst);
+			SigBit sig;
+			if (negated)
+				parse_attempts(net, start, &sig, nullptr);
+			else
+				parse_attempts(net, start, nullptr, &sig);
+			return sig;
+		}
+
+		if (inst->Type() == PRIM_SVA_NOT)
+			return violates(inst->GetInput(), start, !negated, covered);
+
+		if (inst->Type() == PRIM_SVA_AND)
+			return negated ? both(inst->GetInput1(), true, inst->GetInput2(), true) : either(inst->GetInput1(), false, inst->GetInput2(), false);
+
+		if (inst->Type() == PRIM_SVA_OR)
+			return negated ? either(inst->GetInput1(), true, inst->GetInput2(), true) : both(inst->GetInput1(), false, inst->GetInput2(), false);
+
+		if (inst->Type() == PRIM_SVA_IMPLIES)
+			return negated ? either(inst->GetInput1(), false, inst->GetInput2(), true) : both(inst->GetInput1(), true, inst->GetInput2(), false);
+
+		if (inst->Type() == PRIM_SVA_IFF) {
+			// one holds and the other doesn't, or with NEGATED both do or neither
+			Net *a = inst->GetInput1(), *b = inst->GetInput2();
+			SigBit one = both(a, true, b, negated), other = both(a, false, b, !negated);
+			return sva_or(one, other);
+		}
+
+		if (inst->Type() == PRIM_SVA_IF) {
+			SigBit cond = parse_expression(inst->GetInput3());
+			SigBit sig = violates(inst->GetInput2(), sva_and(start, cond), negated, covered);
+			// with a false condition it holds vacuously if it has no else, and not if that's written as 1: there's no telling which
+			if (covered && negated && is_lone_if(inst))
+				parser_error(inst);
+			return sva_or(sig, violates(inst->GetInput1(), sva_and(start, sva_not(cond)), negated, covered));
+		}
+
+		if (inst->Type() == PRIM_SVA_NEXTTIME || inst->Type() == PRIM_SVA_S_NEXTTIME) {
+			int low, high;
+			bool inf;
+			parse_range(inst, low, high, inf);
+			return violates(inst->GetInput(), delayed(start, low), negated, covered);
+		}
+
+		if (is_implication(inst) || is_followed_by(inst)) {
+			if (is_state(inst->GetInput1())) {
+				SigBit cond = state(inst->GetInput1());
+				SigBit sig = violates(inst->GetInput2(), delayed(sva_and(start, cond), step(inst)), negated, covered);
+				return is_implication(inst) == negated && !covered ? sva_or(sva_and(start, sva_not(cond)), sig) : sig;
+			}
+			// some match whose property is violated, for an implication, or with NEGATED for what's followed by it
+			Net *antecedent = inst->GetInput1();
+			if (is_sequence(antecedent) && (is_implication(inst) != negated || (covered && (negated || has_one_length(antecedent))))) {
+				SigBit match;
+				parse_attempts(antecedent, start, &match, nullptr);
+				return violates(inst->GetInput2(), delayed(match, step(inst)), negated, covered);
+			}
+			// else every match's is, if there are any, one attempt's at a time
+			if (!covered && is_sequence(antecedent) && is_bounded(antecedent)) {
+				auto [least, most] = lengths(antecedent);
+				SigBit match, none;
+				if (least == most) {
+					// an attempt has one match, or none
+					parse_attempts(antecedent, start, &match, &none);
+					return sva_or(none, violates(inst->GetInput2(), delayed(match, step(inst)), negated));
+				}
+				// which is known only once the longest is past, and accept_on must know of the cycle it's violated by
+				if (abort_sig != State::S0)
+					parser_error(inst);
+				SigBit due = one_of(start, inst);
+				parse_attempts(antecedent, due, &match, nullptr);
+				std::vector<std::pair<SigBit, SigBit>> tokens;
+				for (int i = most; i > 0; i--, due = delayed(due))
+					tokens.emplace_back(delayed(due, step(inst)), delayed(match, step(inst)));
+				return all_violated(inst->GetInput2(), tokens, negated);
+			}
+		}
+
+		bool always = inst->Type() == PRIM_SVA_ALWAYS || inst->Type() == PRIM_SVA_S_ALWAYS;
+		if (always || inst->Type() == PRIM_SVA_EVENTUALLY || inst->Type() == PRIM_SVA_S_EVENTUALLY) {
+			int low, high;
+			bool inf;
+			parse_range(inst, low, high, inf);
+			Net *body = unclocked(inst->GetInput());
+			SigBit now = delayed(start, low), run = now;
+			if (always != negated) {
+				// violated in any of the cycles
+				if (inf)
+					return violates(body, ongoing(now), negated);
+				for (int i = low; i < high; i++)
+					run = sva_or(run, now = delayed(now));
+				return violates(body, run, negated);
+			}
+			// violated in each of them, which if they have no end is so only of an endless trace
+			if (inf)
+				parser_error(inst);
+			if (is_state(body)) {
+				SigBit sig = violates(body, now, negated);
+				for (int i = low; i < high; i++)
+					sig = violates(body, delayed(sig), negated);
+				return sig;
+			}
+			now = delayed(one_of(start, inst), low);
+			std::vector<std::pair<SigBit, SigBit>> tokens;
+			for (int i = low; i <= high; i++, now = delayed(now))
+				tokens.emplace_back(now, now);
+			return all_violated(body, tokens, negated);
+		}
+
+		if (!negated && (inst->Type() == PRIM_SVA_UNTIL || inst->Type() == PRIM_SVA_UNTIL_WITH) && is_state(inst->GetInput2())) {
+			SigBit unended = sva_not(state(inst->GetInput2()));
+			SigBit run = ongoing(start, unended);
+			return violates(inst->GetInput1(), inst->Type() == PRIM_SVA_UNTIL ? sva_and(run, unended) : run, false);
+		}
+
+		// what it holds until comes: for a weak one that's all of it only for a cover, which takes a trace with an end
+		bool strong_until = inst->Type() == PRIM_SVA_S_UNTIL || inst->Type() == PRIM_SVA_S_UNTIL_WITH;
+		bool until_with = inst->Type() == PRIM_SVA_UNTIL_WITH || inst->Type() == PRIM_SVA_S_UNTIL_WITH;
+		if (negated && (strong_until || (mode_cover && (until_with || inst->Type() == PRIM_SVA_UNTIL))) && is_state(inst->GetInput1())) {
+			SigBit holds = state(inst->GetInput1());
+			SigBit run = ongoing(start, holds);
+			return violates(inst->GetInput2(), until_with ? sva_and(run, holds) : run, true);
+		}
+
+		if (!negated && (inst->Type() == PRIM_SVA_ACCEPT_ON || inst->Type() == PRIM_SVA_SYNC_ACCEPT_ON)) {
+			SigBit outer = abort_sig;
+			abort_sig = sva_or(abort_sig, abort_condition(inst));
+			SigBit sig = unaborted(violates(inst->GetInput2(), unaborted(start), false));
+			abort_sig = outer;
+			return sig;
+		}
+
+		if (is_abort(inst)) {
+			if (is_endless(net, negated))
+				parser_error(inst);
+			Decided a = decide(net, one_of(start, inst));
+			return negated ? a.pass : a.fail;
+		}
+
+		parser_error(inst);
+	}
+
 	void import()
 	{
 		module = importer->module;
@@ -1822,6 +2580,16 @@ struct VerificSvaImporter
 				}
 				else
 				{
+					// SILIMATE: what parse_property() can't read
+					if (!mode_trigger && !is_basic_property(net)) {
+						SigBit start = State::S1;
+						if (clocking.cond_net != nullptr) {
+							start = importer->net_map_at(clocking.cond_net);
+							if (!clocking.cond_pol)
+								start = module->Not(NEW_ID, start);
+						}
+						(mode_cover ? accept_bit : reject_bit) = violates(net, start, mode_cover, mode_cover);
+					} else
 					if (mode_assert || mode_assume) {
 						parse_property(net, nullptr, &reject_bit);
 					} else {
@@ -1863,6 +2631,9 @@ struct VerificSvaImporter
 
 				if (c) {
 					c->set_bool_attribute(ID(keep));
+					// SILIMATE
+					if (async_abort)
+						c->set_bool_attribute(ID(sva_async_abort));
 					importer->import_attributes(c->attributes, root);
 				}
 			}
