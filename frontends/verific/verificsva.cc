@@ -1873,7 +1873,7 @@ struct VerificSvaImporter
 		return least == most;
 	}
 
-	// Whether INST, an if, has no else, or one that's only 1, which Verific gives for none
+	// Whether INST, an if, has no else, or one that's always 1, which Verific gives for none
 	bool is_lone_if(Instance *inst) { return inst->Type() == PRIM_SVA_IF && (inst->GetInput1() == nullptr || inst->GetInput1()->IsPwr()); }
 
 	// Whether an attempt at the property NET may be vacuous, as IEEE 1800 16.14.8 has it, by an antecedent with no match or that fails,
@@ -2290,7 +2290,8 @@ struct VerificSvaImporter
 		net = unwrapped(net, strength);
 
 		Instance *inst = net_to_ast_driver(net);
-		covered = covered && may_be_vacuous(net, negated ? Outcome::holds : Outcome::fails);
+		Outcome outcome = negated ? Outcome::holds : Outcome::fails;
+		covered = covered && may_be_vacuous(net, outcome);
 
 		if (!covered && is_state(net)) {
 			SigBit sig = state(net);
@@ -2326,7 +2327,7 @@ struct VerificSvaImporter
 				};
 				return sva_or(one(a, b), one(b, a));
 			}
-			if (is_abort(inst) && !may_be_vacuous(inst->GetInput2()) && !is_endless(net, negated)) {
+			if (is_abort(inst) && !may_be_vacuous(inst->GetInput2(), outcome) && !is_endless(net, negated)) {
 				Decided a = decide(net, one_of(start, inst), true);
 				return negated ? a.pass : a.fail;
 			}
@@ -2380,8 +2381,9 @@ struct VerificSvaImporter
 		if (inst->Type() == PRIM_SVA_IF) {
 			SigBit cond = parse_expression(inst->GetInput3());
 			SigBit sig = violates(inst->GetInput2(), sva_and(start, cond), negated, covered);
-			if (covered && is_lone_if(inst))
-				return sig;
+			// with a false condition it holds vacuously if it has no else, and not if that's written as 1: there's no telling which
+			if (covered && negated && is_lone_if(inst))
+				parser_error(inst);
 			return sva_or(sig, violates(inst->GetInput1(), sva_and(start, sva_not(cond)), negated, covered));
 		}
 

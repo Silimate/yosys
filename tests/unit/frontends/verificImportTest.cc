@@ -239,11 +239,11 @@ TEST_F(VerificImportTest, ExtNetsRouteInEveryInstanceOfASharedModule)
 TEST_F(VerificImportTest, SvaContinueImportsTheRestOfTheModule)
 {
 	Design failed, continued;
-	// a bounded eventually, which the SVA importer doesn't support
+	// a strong sequence with no end, which the SVA importer doesn't support
 	const char *sv = "module top(input clk, rst, en, req, output reg ack);\n"
 			 "  always @(posedge clk) ack <= req;\n"
 			 "  always @(posedge clk) if (en) begin\n"
-			 "    gated: assert property (req |-> s_eventually [1:2] ack);\n"
+			 "    gated: assert property (req |-> strong (en ##[1:$] ack));\n"
 			 "  end\n"
 			 "  plain: assert property (@(posedge clk) req |=> ack);\n"
 			 "endmodule\n";
