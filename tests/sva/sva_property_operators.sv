@@ -31,6 +31,8 @@ module top (
 	assert property (accept_on (abort) go |=> busy);
 	assert property (accept_on (abort) go |=> busy until last);
 	assert property (not reject_on (abort) (go ##1 !busy && !abort));
+	assert property (sync_reject_on (abort && !abort) (go ##1 busy) |-> age == 0);
+	assume property (sync_reject_on (start && abort) busy || !busy);
 	// each of the sides, or one of them
 	assert property (go |=> busy and nexttime (!busy or age == 1));
 	assert property (go implies nexttime busy);
