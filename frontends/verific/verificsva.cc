@@ -1873,21 +1873,39 @@ struct VerificSvaImporter
 		return least == most;
 	}
 
-	// Whether the property NET may be decided vacuously, as IEEE 1800 16.14.8 has it: by an antecedent with no match, or an abort
-	bool may_be_vacuous(Net *net)
+	// Whether an attempt at the property NET may be vacuous, as IEEE 1800 16.14.8 has it, by an antecedent with no match or an abort:
+	// one that holds, one that fails or any
+	enum class Outcome { holds, fails, any };
+	bool may_be_vacuous(Net *net, Outcome outcome = Outcome::any)
 	{
 		int strength;
 		net = unwrapped(net, strength);
 		if (is_sequence(net))
 			return false;
 		Instance *inst = net_to_ast_driver(net);
-		if (is_implication(inst) || is_followed_by(inst) || is_abort(inst))
-			return true;
-		if (inst->Type() == PRIM_SVA_NOT || inst->Type() == PRIM_SVA_NEXTTIME || inst->Type() == PRIM_SVA_S_NEXTTIME ||
-				inst->Type() == PRIM_SVA_ALWAYS || inst->Type() == PRIM_SVA_S_ALWAYS || inst->Type() == PRIM_SVA_EVENTUALLY ||
+		// an implication fails, and a followed-by holds, only by a match, and an abort decides one way
+		if (is_implication(inst) || is_followed_by(inst))
+			return outcome != (is_implication(inst) ? Outcome::fails : Outcome::holds) || may_be_vacuous(inst->GetInput2(), outcome);
+		if (is_abort(inst)) {
+			bool accepts = inst->Type() == PRIM_SVA_ACCEPT_ON || inst->Type() == PRIM_SVA_SYNC_ACCEPT_ON;
+			return outcome != (accepts ? Outcome::fails : Outcome::holds) || may_be_vacuous(inst->GetInput2(), outcome);
+		}
+		if (inst->Type() == PRIM_SVA_NOT)
+			return may_be_vacuous(inst->GetInput(), outcome == Outcome::holds ? Outcome::fails : outcome == Outcome::fails ? Outcome::holds : outcome);
+		if (inst->Type() == PRIM_SVA_NEXTTIME || inst->Type() == PRIM_SVA_S_NEXTTIME)
+			return may_be_vacuous(inst->GetInput(), outcome);
+		if (inst->Type() == PRIM_SVA_ALWAYS || inst->Type() == PRIM_SVA_S_ALWAYS || inst->Type() == PRIM_SVA_EVENTUALLY ||
 				inst->Type() == PRIM_SVA_S_EVENTUALLY)
 			return may_be_vacuous(inst->GetInput());
-		return may_be_vacuous(inst->GetInput1()) || may_be_vacuous(inst->GetInput2());
+		if (inst->Type() == PRIM_SVA_AND || inst->Type() == PRIM_SVA_OR) {
+			// one side that can't be is enough, and where one side decides it, that it isn't as it does
+			if (!may_be_vacuous(inst->GetInput1()) || !may_be_vacuous(inst->GetInput2()))
+				return false;
+			if (outcome != (inst->Type() == PRIM_SVA_AND ? Outcome::fails : Outcome::holds))
+				return true;
+		} else if (inst->Type() != PRIM_SVA_IF)
+			outcome = Outcome::any;
+		return may_be_vacuous(inst->GetInput1(), outcome) || may_be_vacuous(inst->GetInput2(), outcome);
 	}
 
 	// Whether parse_property() reads NET
@@ -2264,7 +2282,7 @@ struct VerificSvaImporter
 		net = unwrapped(net, strength);
 
 		Instance *inst = net_to_ast_driver(net);
-		covered = covered && may_be_vacuous(net);
+		covered = covered && may_be_vacuous(net, negated ? Outcome::holds : Outcome::fails);
 
 		if (!covered && is_state(net)) {
 			SigBit sig = state(net);
@@ -2287,14 +2305,10 @@ struct VerificSvaImporter
 			if (inst->Type() == PRIM_SVA_AND && negated) {
 				// it takes one of them that isn't
 				Net *a = inst->GetInput1(), *b = inst->GetInput2();
-				if (!may_be_vacuous(a) || !may_be_vacuous(b))
-					return violates(net, start, negated);
 				SigBit token = one_of(start, inst);
 				auto met = [&](Net *side, bool by) { return ongoing(violates(side, token, true, by)); };
 				return sva_or(sva_and(met(a, true), met(b, false)), sva_and(met(a, false), met(b, true)));
 			}
-			if (inst->Type() == PRIM_SVA_OR && negated && (!may_be_vacuous(inst->GetInput1()) || !may_be_vacuous(inst->GetInput2())))
-				return violates(net, start, negated);
 			if (is_abort(inst) && !may_be_vacuous(inst->GetInput2()) && !is_endless(net, negated)) {
 				Decided a = decide(net, one_of(start, inst), true);
 				return negated ? a.pass : a.fail;
