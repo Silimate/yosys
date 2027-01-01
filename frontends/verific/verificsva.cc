@@ -1873,8 +1873,11 @@ struct VerificSvaImporter
 		return least == most;
 	}
 
-	// Whether an attempt at the property NET may be vacuous, as IEEE 1800 16.14.8 has it, by an antecedent with no match or an abort:
-	// one that holds, one that fails or any
+	// Whether INST, an if, has no else, or one that's only 1, which Verific gives for none
+	bool is_lone_if(Instance *inst) { return inst->Type() == PRIM_SVA_IF && (inst->GetInput1() == nullptr || inst->GetInput1()->IsPwr()); }
+
+	// Whether an attempt at the property NET may be vacuous, as IEEE 1800 16.14.8 has it, by an antecedent with no match or that fails,
+	// a false condition with no else, or an abort: one that holds, one that fails or any
 	enum class Outcome { holds, fails, any };
 	bool may_be_vacuous(Net *net, Outcome outcome = Outcome::any)
 	{
@@ -1890,6 +1893,11 @@ struct VerificSvaImporter
 			bool accepts = inst->Type() == PRIM_SVA_ACCEPT_ON || inst->Type() == PRIM_SVA_SYNC_ACCEPT_ON;
 			return outcome != (accepts ? Outcome::fails : Outcome::holds) || may_be_vacuous(inst->GetInput2(), outcome);
 		}
+		// an implies fails only if its antecedent holds, and an if with no else only if its condition does
+		if (inst->Type() == PRIM_SVA_IMPLIES)
+			return outcome != Outcome::fails || may_be_vacuous(inst->GetInput1(), Outcome::holds) || may_be_vacuous(inst->GetInput2(), outcome);
+		if (is_lone_if(inst))
+			return outcome != Outcome::fails || may_be_vacuous(inst->GetInput2(), outcome);
 		if (inst->Type() == PRIM_SVA_NOT)
 			return may_be_vacuous(inst->GetInput(), outcome == Outcome::holds ? Outcome::fails : outcome == Outcome::fails ? Outcome::holds : outcome);
 		if (inst->Type() == PRIM_SVA_NEXTTIME || inst->Type() == PRIM_SVA_S_NEXTTIME)
@@ -2302,12 +2310,21 @@ struct VerificSvaImporter
 		};
 
 		if (covered) {
-			if (inst->Type() == PRIM_SVA_AND && negated) {
-				// it takes one of them that isn't
+			if (inst->Type() == PRIM_SVA_AND || inst->Type() == PRIM_SVA_OR || inst->Type() == PRIM_SVA_IMPLIES) {
 				Net *a = inst->GetInput1(), *b = inst->GetInput2();
 				SigBit token = one_of(start, inst);
-				auto met = [&](Net *side, bool by) { return ongoing(violates(side, token, true, by)); };
-				return sva_or(sva_and(met(a, true), met(b, false)), sva_and(met(a, false), met(b, true)));
+				auto met = [&](Net *side, bool by_not, bool by) { return ongoing(violates(side, token, by_not, by)); };
+				// an implies holds or fails so only if its antecedent holds, neither of its sides vacuously
+				if (inst->Type() == PRIM_SVA_IMPLIES)
+					return sva_and(met(a, true, true), met(b, negated, true));
+				// of the others it takes one side that isn't vacuous: where both must go one way, either of them
+				if ((inst->Type() == PRIM_SVA_AND) == negated)
+					return sva_or(sva_and(met(a, negated, true), met(b, negated, false)), sva_and(met(a, negated, false), met(b, negated, true)));
+				// and where one side is enough, that one, or the other though it goes the other way
+				auto one = [&](Net *side, Net *other) {
+					return sva_or(met(side, negated, true), sva_and(met(side, negated, false), met(other, !negated, true)));
+				};
+				return sva_or(one(a, b), one(b, a));
 			}
 			if (is_abort(inst) && !may_be_vacuous(inst->GetInput2()) && !is_endless(net, negated)) {
 				Decided a = decide(net, one_of(start, inst), true);
@@ -2362,8 +2379,10 @@ struct VerificSvaImporter
 
 		if (inst->Type() == PRIM_SVA_IF) {
 			SigBit cond = parse_expression(inst->GetInput3());
-			return sva_or(violates(inst->GetInput2(), sva_and(start, cond), negated, covered),
-					violates(inst->GetInput1(), sva_and(start, sva_not(cond)), negated, covered));
+			SigBit sig = violates(inst->GetInput2(), sva_and(start, cond), negated, covered);
+			if (covered && is_lone_if(inst))
+				return sig;
+			return sva_or(sig, violates(inst->GetInput1(), sva_and(start, sva_not(cond)), negated, covered));
 		}
 
 		if (inst->Type() == PRIM_SVA_NEXTTIME || inst->Type() == PRIM_SVA_S_NEXTTIME) {
