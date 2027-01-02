@@ -1,0 +1,46 @@
+# An address register with an enable on a wide read port, whose low address bits are constant.
+
+read_verilog << EOT
+
+module top(
+	input clk, we, en,
+	input [1:0] ra,
+	input [3:0] wa,
+	input [3:0] wd,
+	output [15:0] rd,
+);
+
+reg [3:0] mem[0:15];
+reg [1:0] a;
+
+always @(posedge clk) begin
+	if (we)
+		mem[wa] <= wd;
+	if (en)
+		a <= ra;
+end
+
+assign rd = {mem[{a, 2'd3}], mem[{a, 2'd2}], mem[{a, 2'd1}], mem[{a, 2'd0}]};
+
+endmodule
+
+EOT
+
+hierarchy -auto-top
+proc
+opt
+memory_share
+memory_collect
+opt_clean
+select -assert-count 1 t:$mem_v2 r:RD_WIDE_CONTINUATION=4'b1110 %i
+design -save gold
+memory_dff
+opt_clean
+select -assert-count 1 t:$mem_v2 r:RD_CLK_ENABLE=4'b1111 %i
+memory_map
+rename top gate
+design -copy-from gold -as gold top
+cd gold; memory_map; cd ..
+miter -equiv -flatten -make_assert gold gate miter
+hierarchy -top miter
+sat -verify -prove-asserts -seq 8 -set-init-zero miter
