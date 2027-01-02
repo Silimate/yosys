@@ -1,0 +1,24 @@
+# Both bits are tied to 0; only the top one has an init value. An x init is no init,
+# so it can't conflict with the 0 on the same constant.
+read_rtlil << EOT
+module \top
+  attribute \init 2'0x
+  wire width 2 output 1 \o
+  connect \o 2'00
+end
+EOT
+proc_dlatch
+opt_dff
+opt_clean
+
+# Defined init values that disagree on one constant still conflict.
+design -reset
+read_rtlil << EOT
+module \top
+  attribute \init 2'01
+  wire width 2 output 1 \o
+  connect \o 2'00
+end
+EOT
+logger -expect error "Conflicting init values for signal 1'0" 1
+opt_dff
